@@ -1,3 +1,5 @@
+import { DrainState, createControlServer } from "./control/server.js";
+import { EventSender } from "./events/index.js";
 import { ConfigError, loadConfig, type Config } from "./config/index.js";
 import { HlsStore } from "./hls/store.js";
 import { createHttpServer } from "./http/server.js";
@@ -5,6 +7,7 @@ import { newBootId } from "./identity/index.js";
 import { createLogger } from "./log/index.js";
 import { createMediaPipeline } from "./media/pipeline.js";
 import { createRtmpServer } from "./rtmp/server.js";
+import { loadAllTls } from "./tls/index.js";
 
 function configPathFromArgv(argv: readonly string[]): string | undefined {
   const i = argv.indexOf("--config");
@@ -17,33 +20,86 @@ async function run(config: Config): Promise<void> {
   const bootId = newBootId();
   logger.info("engine starting", { nodeId: config.nodeId, bootId });
 
+  // Design §2, §4.1 step 1: all TLS material is read and parsed before anything starts; failure exits with code 1.
+  const tls = loadAllTls(config);
+  if (config.http.shieldSecret === undefined) logger.warn("http.shieldSecret is not set: the Shield credential check is disabled");
+
+  // Design §4.1: node_up is queued first (seq 1); the sender starts only after every listener is bound.
+  const events = new EventSender(config.events, { nodeId: config.nodeId, bootId, secret: config.hook.secret, logger });
+  events.nodeUp({ media: config.advertise.mediaUrl, control: config.advertise.controlUrl });
+
   const store = new HlsStore({ hls: config.hls, logger });
-  const http = createHttpServer({ config, logger, store });
+  const http = createHttpServer({ config, logger, store, ...(tls.http === undefined ? {} : { tls: tls.http }) });
+  const drain = new DrainState((mode) => rtmp.setDraining(mode !== null));
   const rtmp = createRtmpServer({
     config,
     nodeId: config.nodeId,
     bootId,
     logger,
+    ...(tls.rtmps === undefined ? {} : { tls: tls.rtmps }),
     sinkFactory: (info, ctl) => createMediaPipeline({ hls: config.hls, logger, output: store.output(info.connectionId) }, ctl),
+    observer: {
+      ready: (s) => events.ready(s),
+      stalled: (s) => events.stalled(s),
+      recovered: (s) => events.recovered(s),
+      closed: (s, reason) => {
+        events.closed(s, reason);
+        checkDrained();
+      },
+    },
   });
+  const control = createControlServer({ config, nodeId: config.nodeId, bootId, logger, rtmp, drain });
 
   const h = await http.listen();
   logger.info("http listening", { host: h.host, port: h.port });
+  const c = await control.listen();
+  logger.info("control listening", { host: c.host, port: c.port });
   const r = await rtmp.listen();
   logger.info("rtmp listening", { host: config.rtmp.host, port: r.port });
+  if (config.rtmps !== undefined && r.tlsPort !== undefined) logger.info("rtmps listening", { host: config.rtmps.host, port: r.tlsPort });
 
-  let stopping = false;
-  const stop = (signal: string): void => {
-    if (stopping) return;
-    stopping = true;
-    logger.info("engine stopping", { signal });
-    void Promise.all([rtmp.close(), http.close()]).then(() => {
+  // Design §6.2. Steps 2..6 run once.
+  let waitTimer: NodeJS.Timeout | undefined;
+  let waitDone = false;
+  const closing = async (): Promise<void> => {
+    logger.info("engine stopping");
+    try {
+      await Promise.all([http.close(), control.close(), rtmp.close()]);
+      await events.flush(config.shutdown.flushTimeoutMs);
       store.close();
-      process.exit(0);
-    });
+    } catch (e) {
+      logger.error("shutdown failed", { error: e instanceof Error ? e.message : String(e) });
+      process.exit(1);
+    }
+    process.exit(0);
   };
-  process.on("SIGINT", () => stop("SIGINT"));
-  process.on("SIGTERM", () => stop("SIGTERM"));
+  const finishWait = (): void => {
+    if (waitDone) return;
+    waitDone = true;
+    if (waitTimer !== undefined) clearTimeout(waitTimer);
+    // Step 3: next turn, so in-flight handlers and held playlist releases complete first.
+    setImmediate(() => void closing());
+  };
+  function checkDrained(): void {
+    if (drain.mode === "signal" && rtmp.connectionCount() === 0) finishWait();
+  }
+  const onSignal = (signal: string): void => {
+    if (!drain.enterSignal()) return; // further signals are ignored once signal draining has started
+    logger.info("engine draining", { signal, connections: rtmp.connectionCount() });
+    const max = config.shutdown.maxDrainWaitMs;
+    if (max !== undefined) {
+      waitTimer = setTimeout(() => {
+        logger.warn("drain wait expired", { connections: rtmp.connectionCount() });
+        rtmp.shutdownConnections();
+        finishWait();
+      }, max);
+    }
+    checkDrained();
+  };
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+
+  events.start();
 }
 
 const path = configPathFromArgv(process.argv.slice(2));

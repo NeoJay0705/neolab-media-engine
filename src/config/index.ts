@@ -6,7 +6,42 @@ export interface RtmpConfig {
   readonly idleTimeoutMs: number;
   readonly startupTimeoutMs: number;
   readonly noMediaTimeoutMs: number;
+  readonly stallTimeoutMs: number;
+  readonly maxConnectionDurationMs: number;
   readonly maxMessageBytes: number;
+}
+
+export interface TlsConfig {
+  readonly certPath: string;
+  readonly keyPath: string;
+}
+
+export interface RtmpsConfig extends TlsConfig {
+  readonly host: string;
+  readonly port: number;
+}
+
+export interface ControlConfig {
+  readonly host: string;
+  readonly port: number;
+  readonly secret: string;
+}
+
+export interface EventsConfig {
+  readonly url: string;
+  readonly timeoutMs: number;
+  readonly bufferSize: number;
+}
+
+export interface AdvertiseConfig {
+  readonly mediaUrl: string;
+  readonly controlUrl: string;
+}
+
+export interface ShutdownConfig {
+  /** Absent means unlimited. */
+  readonly maxDrainWaitMs?: number;
+  readonly flushTimeoutMs: number;
 }
 
 export interface HookConfig {
@@ -18,6 +53,10 @@ export interface HookConfig {
 export interface HttpConfig {
   readonly host: string;
   readonly port: number;
+  /** Absent: Shield credential check disabled. */
+  readonly shieldSecret?: string;
+  /** Absent: cleartext. */
+  readonly tls?: TlsConfig;
 }
 
 export interface HlsConfig {
@@ -33,9 +72,15 @@ export interface HlsConfig {
 export interface Config {
   readonly nodeId: string;
   readonly rtmp: RtmpConfig;
+  /** Absent: RTMPS disabled. */
+  readonly rtmps?: RtmpsConfig;
   readonly hook: HookConfig;
   readonly http: HttpConfig;
   readonly hls: HlsConfig;
+  readonly control: ControlConfig;
+  readonly events: EventsConfig;
+  readonly advertise: AdvertiseConfig;
+  readonly shutdown: ShutdownConfig;
 }
 
 export class ConfigError extends Error {
@@ -50,6 +95,9 @@ export class ConfigError extends Error {
 type Obj = Record<string, unknown>;
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Node.js setTimeout turns larger delays into 1 ms. */
+const MAX_TIMER_MS = 2147483647;
 
 const NODE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -68,22 +116,43 @@ export function parseConfig(raw: unknown): Config {
   const problems: string[] = [];
   if (!isObj(raw)) throw new ConfigError(["config must be a JSON object"]);
 
-  const topKeys = ["nodeId", "rtmp", "hook", "http", "hls"];
+  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "events", "advertise", "shutdown"];
   for (const k of Object.keys(raw)) {
     if (!topKeys.includes(k)) problems.push(`${k}: unknown key`);
   }
 
-  const section = (name: string, allowed: string[]): Obj => {
-    const v = raw[name];
-    if (v === undefined) return {};
+  /** Returns the object at `parent[key]` (or {} when absent/invalid). `present` tells whether it was a valid object. */
+  const sub = (parent: Obj, parentName: string, key: string, allowed: string[]): { o: Obj; present: boolean } => {
+    const name = parentName === "" ? key : `${parentName}.${key}`;
+    const v = parent[key];
+    if (v === undefined) return { o: {}, present: false };
     if (!isObj(v)) {
       problems.push(`${name}: must be an object`);
-      return {};
+      return { o: {}, present: false };
     }
     for (const k of Object.keys(v)) {
       if (!allowed.includes(k)) problems.push(`${name}.${k}: unknown key`);
     }
-    return v;
+    return { o: v, present: true };
+  };
+  const section = (name: string, allowed: string[]): Obj => sub(raw, "", name, allowed).o;
+  const requiredSection = (name: string, allowed: string[]): Obj => {
+    const r = sub(raw, "", name, allowed);
+    if (raw[name] === undefined) problems.push(`${name}: required`);
+    return r.o;
+  };
+  const httpUrl = (o: Obj, sec: string, key: string): string => {
+    const u = str(o, sec, key, undefined);
+    if (u === "") return u;
+    let ok = false;
+    try {
+      const p = new URL(u).protocol;
+      ok = p === "http:" || p === "https:";
+    } catch {
+      ok = false;
+    }
+    if (!ok) problems.push(`${sec}.${key}: must be an http(s) URL`);
+    return u;
   };
 
   const str = (o: Obj, sec: string, key: string, def: string | undefined): string => {
@@ -120,15 +189,38 @@ export function parseConfig(raw: unknown): Config {
   } else nodeId = raw.nodeId;
 
   // rtmp
-  const r = section("rtmp", ["host", "port", "idleTimeoutMs", "startupTimeoutMs", "noMediaTimeoutMs", "maxMessageBytes"]);
+  const r = section("rtmp", ["host", "port", "idleTimeoutMs", "startupTimeoutMs", "noMediaTimeoutMs", "stallTimeoutMs", "maxConnectionDurationMs", "maxMessageBytes"]);
   const rtmp: RtmpConfig = {
     host: str(r, "rtmp", "host", "0.0.0.0"),
     port: int(r, "rtmp", "port", 1935, 0, 65535),
     idleTimeoutMs: int(r, "rtmp", "idleTimeoutMs", 10000, 1),
     startupTimeoutMs: int(r, "rtmp", "startupTimeoutMs", 15000, 1),
     noMediaTimeoutMs: int(r, "rtmp", "noMediaTimeoutMs", 10000, 1),
+    stallTimeoutMs: int(r, "rtmp", "stallTimeoutMs", 5000, 1, MAX_TIMER_MS),
+    maxConnectionDurationMs: int(r, "rtmp", "maxConnectionDurationMs", 172800000, 1, MAX_TIMER_MS),
     maxMessageBytes: int(r, "rtmp", "maxMessageBytes", 8388608, 1),
   };
+
+  if (rtmp.stallTimeoutMs >= rtmp.noMediaTimeoutMs) {
+    problems.push(
+      `rtmp.stallTimeoutMs: must be < rtmp.noMediaTimeoutMs (${r.stallTimeoutMs === undefined ? "default " : ""}${rtmp.stallTimeoutMs} >= ${rtmp.noMediaTimeoutMs})`,
+    );
+  }
+
+  // rtmps
+  const tls = (parent: Obj, parentName: string, key: string, withListen: boolean): { host: string; port: number; certPath: string; keyPath: string } | undefined => {
+    const name = parentName === "" ? key : `${parentName}.${key}`;
+    const { o, present } = sub(parent, parentName, key, withListen ? ["host", "port", "certPath", "keyPath"] : ["certPath", "keyPath"]);
+    if (!present) return undefined;
+    return {
+      host: withListen ? str(o, name, "host", "0.0.0.0") : "",
+      port: withListen ? int(o, name, "port", 443, 0, 65535) : 0,
+      certPath: str(o, name, "certPath", undefined),
+      keyPath: str(o, name, "keyPath", undefined),
+    };
+  };
+  const rt = tls(raw, "", "rtmps", true);
+  const rtmps: RtmpsConfig | undefined = rt === undefined ? undefined : Object.freeze(rt);
 
   // hook
   const h = section("hook", ["url", "secret", "timeoutMs"]);
@@ -150,10 +242,13 @@ export function parseConfig(raw: unknown): Config {
   };
 
   // http
-  const ht = section("http", ["host", "port"]);
+  const ht = section("http", ["host", "port", "shieldSecret", "tls"]);
+  const httpTls = tls(ht, "http", "tls", false);
   const http: HttpConfig = {
     host: str(ht, "http", "host", "0.0.0.0"),
     port: int(ht, "http", "port", 8080, 0, 65535),
+    ...(ht.shieldSecret === undefined ? {} : { shieldSecret: str(ht, "http", "shieldSecret", undefined) }),
+    ...(httpTls === undefined ? {} : { tls: Object.freeze({ certPath: httpTls.certPath, keyPath: httpTls.keyPath }) }),
   };
 
   // hls
@@ -184,13 +279,43 @@ export function parseConfig(raw: unknown): Config {
     retentionMs: int(l, "hls", "retentionMs", 60000, 1),
   };
 
+  // control, events, advertise, shutdown
+  const c = requiredSection("control", ["host", "port", "secret"]);
+  const control: ControlConfig = {
+    host: str(c, "control", "host", "0.0.0.0"),
+    port: int(c, "control", "port", 8090, 0, 65535),
+    secret: raw.control === undefined ? "" : str(c, "control", "secret", undefined),
+  };
+  const e = requiredSection("events", ["url", "timeoutMs", "bufferSize"]);
+  const events: EventsConfig = {
+    url: raw.events === undefined ? "" : httpUrl(e, "events", "url"),
+    timeoutMs: int(e, "events", "timeoutMs", 3000, 1, MAX_TIMER_MS),
+    bufferSize: int(e, "events", "bufferSize", 10000, 1),
+  };
+  const a = requiredSection("advertise", ["mediaUrl", "controlUrl"]);
+  const advertise: AdvertiseConfig = {
+    mediaUrl: raw.advertise === undefined ? "" : httpUrl(a, "advertise", "mediaUrl"),
+    controlUrl: raw.advertise === undefined ? "" : httpUrl(a, "advertise", "controlUrl"),
+  };
+  const sd = section("shutdown", ["maxDrainWaitMs", "flushTimeoutMs"]);
+  const maxDrainWaitMs = sd.maxDrainWaitMs === undefined ? undefined : int(sd, "shutdown", "maxDrainWaitMs", 1, 1, MAX_TIMER_MS);
+  const shutdown: ShutdownConfig = {
+    ...(maxDrainWaitMs === undefined ? {} : { maxDrainWaitMs }),
+    flushTimeoutMs: int(sd, "shutdown", "flushTimeoutMs", 5000, 1, MAX_TIMER_MS),
+  };
+
   if (problems.length > 0) throw new ConfigError(problems);
 
   return Object.freeze({
     nodeId,
     rtmp: Object.freeze(rtmp),
+    ...(rtmps === undefined ? {} : { rtmps }),
     hook: Object.freeze(hook),
     http: Object.freeze(http),
     hls: Object.freeze(hls),
+    control: Object.freeze(control),
+    events: Object.freeze(events),
+    advertise: Object.freeze(advertise),
+    shutdown: Object.freeze(shutdown),
   });
 }

@@ -23,6 +23,7 @@ import {
 } from "./chunk.js";
 import { ProtocolError } from "./errors.js";
 import { ServerHandshake } from "./handshake.js";
+import type { LifecycleObserver, Snapshot } from "./lifecycle.js";
 import type { CloseReason, MediaSink, SinkFactory } from "./sink.js";
 
 const OWN_WINDOW_ACK_SIZE = 5_000_000;
@@ -51,6 +52,13 @@ export interface ConnectionDeps {
   sinkFactory: SinkFactory;
   /** Called once the underlying socket has actually closed. */
   onClosed: (conn: RtmpConnection) => void;
+  observer: LifecycleObserver;
+  /** True while new publishes must be rejected before any hook call. */
+  isDraining: () => boolean;
+  /** Adds the connection to the registry (it has a connectionId and is not closed). */
+  register: (conn: RtmpConnection, connectionId: string) => void;
+  /** Removes it again; called synchronously inside the logical close, before the observer's `closed`. */
+  unregister: (connectionId: string) => void;
 }
 
 export class RtmpConnection {
@@ -74,11 +82,17 @@ export class RtmpConnection {
   private publishReceived = false;
   private admitted = false;
   private isReady = false;
+  private stalled = false;
+  private startedAt = 0;
+  private lastMediaAt: number | null = null;
+  private registered = false;
 
   private sink: MediaSink | undefined;
   private idleTimer: NodeJS.Timeout | undefined;
   private startupTimer: NodeJS.Timeout | undefined;
   private noMediaTimer: NodeJS.Timeout | undefined;
+  private stallTimer: NodeJS.Timeout | undefined;
+  private maxDurationTimer: NodeJS.Timeout | undefined;
   private flushTimer: NodeJS.Timeout | undefined;
 
   private receivedBytes = 0;
@@ -112,8 +126,42 @@ export class RtmpConnection {
 
   /** Server shutdown: closes the connection and force-destroys the socket, also if it is still flushing. */
   shutdown(): void {
-    this.close("disconnected", "shutdown");
+    this.close("shutdown", "shutdown");
     this.socket.destroy();
+  }
+
+  /** Control API termination, in any state (a pending hook call is aborted). */
+  terminate(): void {
+    this.close("terminated", "terminated");
+  }
+
+  /** Undefined until a connectionId was assigned. */
+  snapshot(): Snapshot | undefined {
+    if (this.connectionId === undefined) return undefined;
+    return {
+      connectionId: this.connectionId,
+      streamId: this.streamId ?? null,
+      state: !this.admitted ? "admitting" : this.isReady ? "ready" : "publishing",
+      stalled: this.stalled,
+      startedAt: this.startedAt,
+      lastMediaAt: this.lastMediaAt,
+    };
+  }
+
+  private notify(fn: (o: LifecycleObserver, s: Snapshot) => void): void {
+    const s = this.snapshot();
+    if (s === undefined) return;
+    try {
+      fn(this.deps.observer, s);
+    } catch (e) {
+      this.log.error("lifecycle observer failed", { connectionId: s.connectionId, error: errMessage(e) });
+    }
+  }
+
+  private onStall(): void {
+    if (this.closed || this.stalled) return;
+    this.stalled = true;
+    this.notify((o, s) => o.stalled(s));
   }
 
   // ------------------------------------------------------------ input
@@ -193,8 +241,17 @@ export class RtmpConnection {
         const sink = this.sink;
         if (!this.admitted || sink === undefined) throw new ProtocolError("media before admission");
         this.noMediaTimer?.refresh();
+        this.lastMediaAt = Date.now();
         if (msg.type === MSG_AUDIO) sink.onAudio(msg.timestamp, p);
         else sink.onVideo(msg.timestamp, p);
+        // Only after the sink accepted the message and the connection is still open (design §3.3).
+        if (!this.closed && this.stallTimer !== undefined) {
+          this.stallTimer.refresh();
+          if (this.stalled) {
+            this.stalled = false;
+            this.notify((o, s) => o.recovered(s));
+          }
+        }
         return;
       }
       default:
@@ -301,9 +358,23 @@ export class RtmpConnection {
   private startAdmission(streamKey: string): void {
     const connectionId = newConnectionId();
     this.connectionId = connectionId;
+    this.startedAt = Date.now();
     const app = this.app ?? "";
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
+    if (this.deps.isDraining()) {
+      // Answered before any hook call; never enters the registry (design §6.1).
+      this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
+        level: "error",
+        code: "NetStream.Publish.BadName",
+        description: "Publish rejected.",
+      });
+      this.close("rejected", "draining", true);
+      return;
+    }
+    this.registered = true;
+    this.deps.register(this, connectionId);
+    this.maxDurationTimer = setTimeout(() => this.close("max_duration"), this.cfg.rtmp.maxConnectionDurationMs);
     // Stop all input: nothing already buffered may be processed before the hook settles.
     this.parser.pause();
     this.socket.pause();
@@ -346,9 +417,12 @@ export class RtmpConnection {
         { connectionId, streamId: result.streamId, app },
         {
           ready: () => {
+            if (this.closed || this.isReady) return;
             this.isReady = true;
             if (this.startupTimer !== undefined) clearTimeout(this.startupTimer);
             this.startupTimer = undefined;
+            this.stallTimer = setTimeout(() => this.onStall(), this.cfg.rtmp.stallTimeoutMs);
+            this.notify((o, s) => o.ready(s));
           },
           fail: (detail) => this.close("protocol_error", detail),
         },
@@ -403,10 +477,14 @@ export class RtmpConnection {
     if (this.closed) return;
     this.closed = true;
     this.closeReason = reason;
-    for (const t of [this.idleTimer, this.startupTimer, this.noMediaTimer]) {
+    for (const t of [this.idleTimer, this.startupTimer, this.noMediaTimer, this.stallTimer, this.maxDurationTimer]) {
       if (t !== undefined) clearTimeout(t);
     }
-    this.idleTimer = this.startupTimer = this.noMediaTimer = undefined;
+    this.idleTimer = this.startupTimer = this.noMediaTimer = this.stallTimer = this.maxDurationTimer = undefined;
+    if (this.registered && this.connectionId !== undefined) {
+      this.registered = false;
+      this.deps.unregister(this.connectionId);
+    }
     this.hookAbort.abort();
     this.parser.pause();
 
@@ -426,5 +504,6 @@ export class RtmpConnection {
       reason,
       ...(detail === undefined ? {} : { detail }),
     });
+    this.notify((o, s) => o.closed(s, reason));
   }
 }

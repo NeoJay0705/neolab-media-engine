@@ -12,7 +12,12 @@ function write(obj: unknown): string {
   writeFileSync(p, JSON.stringify(obj));
   return p;
 }
-const base = () => ({ nodeId: "n1", hook: { url: "http://h/x", secret: "s" } });
+const p2 = () => ({
+  control: { secret: "c" },
+  events: { url: "http://127.0.0.1:1/events" },
+  advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
+});
+const base = () => ({ nodeId: "n1", hook: { url: "http://h/x", secret: "s" }, ...p2() });
 
 function problems(obj: unknown): string {
   try {
@@ -29,11 +34,27 @@ describe("loadConfig", () => {
     const c = loadConfig("config.example.json");
     expect(c).toEqual({
       nodeId: "node-1",
-      rtmp: { host: "0.0.0.0", port: 1935, idleTimeoutMs: 10000, startupTimeoutMs: 15000, noMediaTimeoutMs: 10000, maxMessageBytes: 8388608 },
+      rtmp: {
+        host: "0.0.0.0",
+        port: 1935,
+        idleTimeoutMs: 10000,
+        startupTimeoutMs: 15000,
+        noMediaTimeoutMs: 10000,
+        stallTimeoutMs: 5000,
+        maxConnectionDurationMs: 172800000,
+        maxMessageBytes: 8388608,
+      },
       hook: { url: "http://127.0.0.1:3000/hook", secret: "change-me", timeoutMs: 3000 },
       http: { host: "0.0.0.0", port: 8080 },
       hls: { partTargetMs: 500, segmentTargetMs: 2000, maxSegmentDurationSec: 12, extraWindowSegments: 0, retentionMs: 60000 },
+      control: { host: "0.0.0.0", port: 8090, secret: "change-me" },
+      events: { url: "http://127.0.0.1:3000/events", timeoutMs: 3000, bufferSize: 10000 },
+      advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
+      shutdown: { flushTimeoutMs: 5000 },
     });
+    expect("rtmps" in c).toBe(false);
+    expect("tls" in c.http).toBe(false);
+    expect("maxDrainWaitMs" in c.shutdown).toBe(false);
     expect("holdTimeoutMs" in c.hls).toBe(false);
     expect(Object.isFrozen(c) && Object.isFrozen(c.rtmp) && Object.isFrozen(c.hls)).toBe(true);
   });
@@ -47,16 +68,16 @@ describe("loadConfig", () => {
   });
 
   it("rejects missing/invalid nodeId", () => {
-    expect(problems({ hook: base().hook })).toContain("nodeId");
+    expect(problems({ hook: base().hook, ...p2() })).toContain("nodeId");
     expect(problems({ ...base(), nodeId: "bad id" })).toContain("nodeId");
     expect(problems({ ...base(), nodeId: "a".repeat(65) })).toContain("nodeId");
   });
 
   it("rejects missing/invalid hook fields", () => {
-    expect(problems({ nodeId: "n" })).toMatch(/hook\.url[^]*hook\.secret|hook\.secret[^]*hook\.url/);
-    expect(problems({ nodeId: "n", hook: { url: "ftp://x", secret: "s" } })).toContain("hook.url");
-    expect(problems({ nodeId: "n", hook: { url: "not a url", secret: "s" } })).toContain("hook.url");
-    expect(problems({ nodeId: "n", hook: { url: "http://x", secret: "" } })).toContain("hook.secret");
+    expect(problems({ nodeId: "n", ...p2() })).toMatch(/hook\.url[^]*hook\.secret|hook\.secret[^]*hook\.url/);
+    expect(problems({ nodeId: "n", ...p2(), hook: { url: "ftp://x", secret: "s" } })).toContain("hook.url");
+    expect(problems({ nodeId: "n", ...p2(), hook: { url: "not a url", secret: "s" } })).toContain("hook.url");
+    expect(problems({ nodeId: "n", ...p2(), hook: { url: "http://x", secret: "" } })).toContain("hook.secret");
     expect(problems({ ...base(), hook: { ...base().hook, timeoutMs: 0 } })).toContain("hook.timeoutMs");
   });
 
@@ -100,7 +121,90 @@ describe("loadConfig", () => {
 
   it("lists every problem at once", () => {
     const m = problems({ nodeId: "!", rtmp: { port: -1 }, hook: {}, extra: 1 });
-    for (const f of ["nodeId", "rtmp.port", "hook.url", "hook.secret", "extra"]) expect(m).toContain(f);
+    for (const f of ["nodeId", "rtmp.port", "hook.url", "hook.secret", "extra", "control: required", "events: required", "advertise: required"]) expect(m).toContain(f);
+  });
+
+  it("applies P2 defaults for a minimal config", () => {
+    const c = loadConfig(write(base()));
+    expect(c.rtmp.maxConnectionDurationMs).toBe(172800000);
+    expect(c.rtmp.stallTimeoutMs).toBe(5000);
+    expect(c.shutdown).toEqual({ flushTimeoutMs: 5000 });
+    expect("maxDrainWaitMs" in c.shutdown).toBe(false);
+    expect("rtmps" in c).toBe(false);
+    expect("shieldSecret" in c.http).toBe(false);
+    expect("tls" in c.http).toBe(false);
+    expect(c.control).toEqual({ host: "0.0.0.0", port: 8090, secret: "c" });
+    expect(c.events).toEqual({ url: "http://127.0.0.1:1/events", timeoutMs: 3000, bufferSize: 10000 });
+  });
+
+  it("accepts the optional P2 keys", () => {
+    const c = loadConfig(
+      write({
+        ...base(),
+        rtmps: { port: 0, certPath: "/c.pem", keyPath: "/k.pem" },
+        http: { shieldSecret: "x", tls: { certPath: "/c.pem", keyPath: "/k.pem" } },
+        shutdown: { maxDrainWaitMs: 60000, flushTimeoutMs: 100 },
+      }),
+    );
+    expect(c.rtmps).toEqual({ host: "0.0.0.0", port: 0, certPath: "/c.pem", keyPath: "/k.pem" });
+    expect(c.http.tls).toEqual({ certPath: "/c.pem", keyPath: "/k.pem" });
+    expect(c.http.shieldSecret).toBe("x");
+    expect(c.shutdown).toEqual({ maxDrainWaitMs: 60000, flushTimeoutMs: 100 });
+  });
+
+  it("rejects stallTimeoutMs >= noMediaTimeoutMs (explicit and via the default)", () => {
+    expect(problems({ ...base(), rtmp: { stallTimeoutMs: 10000 } })).toContain("rtmp.stallTimeoutMs");
+    expect(problems({ ...base(), rtmp: { stallTimeoutMs: 3000, noMediaTimeoutMs: 3000 } })).toContain("rtmp.stallTimeoutMs");
+    expect(problems({ ...base(), rtmp: { noMediaTimeoutMs: 5000 } })).toContain("rtmp.stallTimeoutMs");
+    expect(() => loadConfig(write({ ...base(), rtmp: { stallTimeoutMs: 1000, noMediaTimeoutMs: 1001 } }))).not.toThrow();
+  });
+
+  it("rejects timer values above 2147483647 and invalid P2 numbers", () => {
+    const big = 2147483648;
+    expect(problems({ ...base(), rtmp: { stallTimeoutMs: big, noMediaTimeoutMs: big + 1 } })).toContain("rtmp.stallTimeoutMs");
+    expect(problems({ ...base(), rtmp: { maxConnectionDurationMs: big } })).toContain("rtmp.maxConnectionDurationMs");
+    expect(problems({ ...base(), rtmp: { maxConnectionDurationMs: 0 } })).toContain("rtmp.maxConnectionDurationMs");
+    expect(problems({ ...base(), events: { ...p2().events, timeoutMs: big } })).toContain("events.timeoutMs");
+    expect(problems({ ...base(), shutdown: { maxDrainWaitMs: big } })).toContain("shutdown.maxDrainWaitMs");
+    expect(problems({ ...base(), shutdown: { maxDrainWaitMs: 0 } })).toContain("shutdown.maxDrainWaitMs");
+    expect(problems({ ...base(), shutdown: { flushTimeoutMs: big } })).toContain("shutdown.flushTimeoutMs");
+    expect(problems({ ...base(), control: { secret: "c", port: 65536 } })).toContain("control.port");
+    expect(() => loadConfig(write({ ...base(), rtmp: { maxConnectionDurationMs: 2147483647 } }))).not.toThrow();
+  });
+
+  it("rejects events.bufferSize 0", () => {
+    expect(problems({ ...base(), events: { ...p2().events, bufferSize: 0 } })).toContain("events.bufferSize");
+  });
+
+  it("requires control, events and advertise and their mandatory fields", () => {
+    const { control: _c, ...noControl } = base();
+    const { events: _e, ...noEvents } = base();
+    const { advertise: _a, ...noAdvertise } = base();
+    expect(problems(noControl)).toContain("control: required");
+    expect(problems(noEvents)).toContain("events: required");
+    expect(problems(noAdvertise)).toContain("advertise: required");
+    expect(problems({ ...base(), control: { port: 1 } })).toContain("control.secret");
+    expect(problems({ ...base(), control: { secret: "" } })).toContain("control.secret");
+    expect(problems({ ...base(), events: { bufferSize: 5 } })).toContain("events.url");
+    expect(problems({ ...base(), advertise: { mediaUrl: "http://m" } })).toContain("advertise.controlUrl");
+    expect(problems({ ...base(), advertise: { controlUrl: "http://m" } })).toContain("advertise.mediaUrl");
+  });
+
+  it("rejects non-http(s) events.url and advertise URLs", () => {
+    expect(problems({ ...base(), events: { url: "ftp://x" } })).toContain("events.url");
+    expect(problems({ ...base(), events: { url: "nope" } })).toContain("events.url");
+    expect(problems({ ...base(), advertise: { mediaUrl: "rtmp://x", controlUrl: "http://c" } })).toContain("advertise.mediaUrl");
+    expect(problems({ ...base(), advertise: { mediaUrl: "http://m", controlUrl: "ws://c" } })).toContain("advertise.controlUrl");
+  });
+
+  it("requires certPath and keyPath in every TLS block", () => {
+    expect(problems({ ...base(), rtmps: { keyPath: "/k" } })).toContain("rtmps.certPath");
+    expect(problems({ ...base(), rtmps: { certPath: "/c" } })).toContain("rtmps.keyPath");
+    expect(problems({ ...base(), rtmps: { certPath: "", keyPath: "/k" } })).toContain("rtmps.certPath");
+    expect(problems({ ...base(), http: { tls: { keyPath: "/k" } } })).toContain("http.tls.certPath");
+    expect(problems({ ...base(), http: { tls: { certPath: "/c" } } })).toContain("http.tls.keyPath");
+    expect(problems({ ...base(), http: { shieldSecret: "" } })).toContain("http.shieldSecret");
+    expect(problems({ ...base(), rtmps: { certPath: "/c", keyPath: "/k", port: 70000 } })).toContain("rtmps.port");
   });
 
   it("reports unreadable and malformed files as ConfigError", () => {

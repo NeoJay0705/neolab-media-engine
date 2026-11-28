@@ -1,3 +1,4 @@
+import { P2_REQUIRED } from "./harness.js";
 import { parseConfig, type Config } from "../../src/config/index.js";
 import { HlsStore } from "../../src/hls/store.js";
 import { createHttpServer, type HttpServer } from "../../src/http/server.js";
@@ -25,6 +26,7 @@ export async function startHls(hls: Record<string, number> = {}): Promise<HlsFix
     hook: { url: "http://127.0.0.1:1/hook", secret: "s" },
     http: { host: "127.0.0.1", port: 0 },
     hls: h,
+    ...P2_REQUIRED,
   });
   const lines: string[] = [];
   const logger = createLogger((l) => lines.push(l));

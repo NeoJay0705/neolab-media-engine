@@ -3,10 +3,17 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { parseConfig, type Config } from "../../src/config/index.js";
 import { createLogger } from "../../src/log/index.js";
-import { createRtmpServer, type CloseReason, type IngestInfo, type MediaSink, type RtmpServer, type SinkControl, type SinkFactory } from "../../src/rtmp/server.js";
+import { createRtmpServer, type CloseReason, type LifecycleObserver, type Snapshot, type IngestInfo, type MediaSink, type RtmpServer, type SinkControl, type SinkFactory } from "../../src/rtmp/server.js";
 
 export const STREAM_KEY = "KEY-very-secret-8f3a";
 export const HOOK_SECRET = "HOOKSECRET-d41d8cd9";
+
+/** The P2 sections that every valid config needs (fake values). */
+export const P2_REQUIRED = {
+  control: { host: "127.0.0.1", port: 0, secret: "CONTROLSECRET-test" },
+  events: { url: "http://127.0.0.1:1/events" },
+  advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
+};
 
 export type LogLine = { level: string; msg: string; [k: string]: unknown };
 
@@ -50,12 +57,32 @@ export interface EngineOptions {
   rtmp?: Record<string, number>;
   sink?: SinkBehavior;
   sinkFactory?: SinkFactory;
+  observer?: LifecycleObserver;
+}
+
+export interface ObservedEvent {
+  type: "ready" | "stalled" | "recovered" | "closed";
+  snapshot: Snapshot;
+  reason?: CloseReason;
+}
+
+/** A lifecycle observer that records every call in order. */
+export function recordingObserver(): { observer: LifecycleObserver; events: ObservedEvent[] } {
+  const events: ObservedEvent[] = [];
+  const observer: LifecycleObserver = {
+    ready: (snapshot) => void events.push({ type: "ready", snapshot }),
+    stalled: (snapshot) => void events.push({ type: "stalled", snapshot }),
+    recovered: (snapshot) => void events.push({ type: "recovered", snapshot }),
+    closed: (snapshot, reason) => void events.push({ type: "closed", snapshot, reason }),
+  };
+  return { observer, events };
 }
 
 export async function startEngine(opts: EngineOptions = {}): Promise<Engine> {
   const config = parseConfig({
     nodeId: "node-test",
     rtmp: { host: "127.0.0.1", port: 0, idleTimeoutMs: 20000, startupTimeoutMs: 20000, noMediaTimeoutMs: 20000, ...opts.rtmp },
+    ...P2_REQUIRED,
     hook: { url: opts.hookUrl ?? "http://127.0.0.1:1/hook", secret: HOOK_SECRET, timeoutMs: opts.hookTimeoutMs ?? 3000 },
   });
   const lines: string[] = [];
@@ -76,7 +103,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<Engine> {
       };
       return sink;
     });
-  const server = createRtmpServer({ config, nodeId: "node-test", bootId: "boot-test", logger, sinkFactory });
+  const server = createRtmpServer({ config, nodeId: "node-test", bootId: "boot-test", logger, sinkFactory, ...(opts.observer === undefined ? {} : { observer: opts.observer }) });
   const { port } = await server.listen();
   const logs = (): LogLine[] => lines.map((l) => JSON.parse(l) as LogLine);
   return {
@@ -173,8 +200,6 @@ export async function startStubHook(handler: (req: http.IncomingMessage, res: ht
 
 /** A URL on a port where nothing listens. */
 export async function closedPortUrl(): Promise<string> {
-  const s = await startStubHook((_q, res) => res.end());
-  const url = s.url;
-  await s.close();
-  return url;
+  // Port 1 is privileged and never listened on here: a freed ephemeral port could be reused by a parallel test.
+  return "http://127.0.0.1:1/hook";
 }

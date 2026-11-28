@@ -7,7 +7,7 @@ import { createHttpServer, type HttpServer } from "../../src/http/server.js";
 import { createLogger } from "../../src/log/index.js";
 import { createMediaPipeline } from "../../src/media/pipeline.js";
 import { createRtmpServer, type RtmpServer } from "../../src/rtmp/server.js";
-import { HOOK_SECRET, STREAM_KEY, waitFor, type LogLine } from "./harness.js";
+import { HOOK_SECRET, P2_REQUIRED, STREAM_KEY, waitFor, type LogLine } from "./harness.js";
 import { get, type Res } from "./hls.js";
 
 export interface Full {
@@ -39,6 +39,7 @@ export async function startFull(o: FullOptions = {}): Promise<Full> {
     hook: { url: `http://127.0.0.1:${hook.port}/`, secret: HOOK_SECRET, timeoutMs: 3000 },
     http: { host: "127.0.0.1", port: 0 },
     hls: o.hls ?? {},
+    ...P2_REQUIRED,
   });
   const lines: string[] = [];
   const logger = createLogger((l) => lines.push(l));

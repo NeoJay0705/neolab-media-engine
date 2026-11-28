@@ -6,7 +6,9 @@
     "idleTimeoutMs": 10000,
     "startupTimeoutMs": 15000,
     "noMediaTimeoutMs": 10000,
-    "maxMessageBytes": 8388608
+    "maxMessageBytes": 8388608,
+    "stallTimeoutMs": 5000,
+    "maxConnectionDurationMs": 172800000
   },
   "hook": {
     "url": "http://127.0.0.1:3000/hook",
@@ -23,5 +25,22 @@
     "maxSegmentDurationSec": 12,
     "extraWindowSegments": 0,
     "retentionMs": 60000
+  },
+  "control": {
+    "host": "0.0.0.0",
+    "port": 8090,
+    "secret": "change-me"
+  },
+  "events": {
+    "url": "http://127.0.0.1:3000/events",
+    "timeoutMs": 3000,
+    "bufferSize": 10000
+  },
+  "advertise": {
+    "mediaUrl": "http://127.0.0.1:8080",
+    "controlUrl": "http://127.0.0.1:8090"
+  },
+  "shutdown": {
+    "flushTimeoutMs": 5000
   }
 }

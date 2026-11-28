@@ -1,10 +1,14 @@
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import https from "node:https";
+import type { AddressInfo, Socket } from "node:net";
 import type { Config } from "../config/index.js";
+import { bearerCheck } from "./bearer.js";
+import { closeHttpServer } from "./close.js";
 import { renderPlaylist } from "../hls/playlist.js";
 import type { ConnectionState, HlsStore } from "../hls/store.js";
 import { partCheck, playlistCheck, Waiters, type Check, type Held } from "../hls/waiters.js";
 import type { Logger } from "../log/index.js";
+import type { TlsMaterial } from "../tls/index.js";
 
 /*
  * HTTP layer (design §6.3, §6.5). Spec: draft-pantos-hls-rfc8216bis-22 §6.2.5.2:
@@ -21,6 +25,8 @@ export interface HttpServerOptions {
   config: Config;
   logger: Logger;
   store: HlsStore;
+  /** Serve HTTPS (HTTP/1.1) with this material instead of cleartext HTTP (design §7). */
+  tls?: TlsMaterial;
 }
 
 export interface HttpServer {
@@ -148,8 +154,12 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
     sendError(res, 404, "not found");
   };
 
-  const server = http.createServer((req, res) => {
+  // Shield credential (design §7): checked before the method and the route.
+  const shieldOk = config.http.shieldSecret === undefined ? undefined : bearerCheck(config.http.shieldSecret);
+
+  const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
     try {
+      if (shieldOk !== undefined && !shieldOk(req.headers.authorization)) return sendError(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });
       if (req.method !== "GET") return sendError(res, 405, "method not allowed", { Allow: "GET" });
       let url: URL;
       try {
@@ -167,7 +177,22 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       if (!res.headersSent) sendError(res, 500, "internal error");
       else res.destroy();
     }
-  });
+  };
+  /** Raw TCP sockets of the HTTPS listener: `closeAllConnections()` does not reach those still in the TLS handshake. */
+  const rawSockets = new Set<Socket>();
+  let server: http.Server;
+  if (config.http.tls === undefined) {
+    server = http.createServer(handler);
+  } else {
+    if (opts.tls === undefined) throw new Error("http.tls is configured but no TLS material was given");
+    server = https.createServer({ cert: opts.tls.cert, key: opts.tls.key, handshakeTimeout: config.rtmp.idleTimeoutMs }, handler) as unknown as http.Server;
+    server.on("connection", (raw: Socket) => {
+      rawSockets.add(raw);
+      raw.once("close", () => rawSockets.delete(raw));
+    });
+    // Failed handshakes (scanners, timeouts, bad clients) are not engine errors; the socket is already destroyed.
+    server.on("tlsClientError", () => {});
+  }
 
   return {
     listen() {
@@ -184,11 +209,9 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       });
     },
     close() {
-      return new Promise((resolve) => {
-        waiters.close();
-        if (!server.listening) return resolve();
-        server.close(() => resolve());
-        server.closeAllConnections();
+      waiters.close();
+      return closeHttpServer(server, undefined, () => {
+        for (const raw of [...rawSockets]) raw.destroy();
       });
     },
     heldRequests: () => waiters.size,

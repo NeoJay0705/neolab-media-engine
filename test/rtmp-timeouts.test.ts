@@ -43,7 +43,7 @@ describe("V6 timeouts", () => {
   }, 30000);
 
   it("(c) no-media timeout: ready on first video, then SIGSTOP the publisher -> timeout", async () => {
-    const engine = await setup({ noMediaTimeoutMs: 1500, startupTimeoutMs: 500 }, true);
+    const engine = await setup({ noMediaTimeoutMs: 1500, stallTimeoutMs: 700, startupTimeoutMs: 500 }, true);
     const ff = spawnFfmpeg(engine.port, STREAM_KEY);
     const sink = await waitFor(() => engine.sinks[0], 20000, "sink");
     await waitFor(() => sink.video.length >= 1, 20000, "first video (ready)");

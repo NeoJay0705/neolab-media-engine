@@ -78,6 +78,10 @@ describe("main wiring", () => {
         rtmp: { host: "127.0.0.1", port: 0 },
         hook: { url: hookUrl, secret: HOOK_SECRET, timeoutMs: 3000 },
         http: { host: "127.0.0.1", port: 0 },
+        control: { host: "127.0.0.1", port: 0, secret: "CONTROLSECRET-main" },
+        events: { url: "http://127.0.0.1:1/events" },
+        advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
+        shutdown: { flushTimeoutMs: 500 },
       }),
     );
     return p;
@@ -106,12 +110,12 @@ describe("main wiring", () => {
     expect(ids[0]).not.toBe(ids[1]);
   }, 30000);
 
-  it("accepts an ffmpeg publish via the example hook, serves the playlist, exits 0 on SIGTERM (also while publishing)", async () => {
+  it("accepts an ffmpeg publish via the example hook, serves the playlist; SIGTERM drains (stays up while publishing), exits 0 once the stream ended", async () => {
     const hook = await startHookServer({ secret: HOOK_SECRET, keys: { [STREAM_KEY]: "stream-main" }, port: 0, host: "127.0.0.1" });
     hooks.push(hook);
     const m = startMain(writeConfig(`http://127.0.0.1:${hook.port}/`));
     const p = await ports(m);
-    spawnFfmpeg(p.rtmp, STREAM_KEY);
+    const ff = spawnFfmpeg(p.rtmp, STREAM_KEY);
     const acc = await waitFor(() => m.out().find((l) => l.msg === "publish accepted"), 20000, "publish accepted");
     expect(acc).toMatchObject({ streamId: "stream-main" });
     const id = acc.connectionId as string;
@@ -122,7 +126,15 @@ describe("main wiring", () => {
     expect(init.status).toBe(200);
     expect(m.stdout()).not.toContain(STREAM_KEY);
     expect(m.stdout()).not.toContain(HOOK_SECRET);
+    // Drain semantics (design §6.2): SIGTERM does not cut a live stream; the process exits 0 after the encoder quit.
+    let exited = false;
+    void m.exit.then(() => (exited = true));
     m.proc.kill("SIGTERM");
+    await waitFor(() => m.out().find((l) => l.msg === "engine draining"), 5000, "engine draining");
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(exited).toBe(false);
+    expect((await fetch(`${base}/live/${id}/init-0.mp4`)).status).toBe(200);
+    ff.proc.kill("SIGINT");
     expect(await m.exit).toEqual({ code: 0, signal: null });
     expect(m.out().some((l) => l.msg === "engine stopping")).toBe(true);
   }, 60000);

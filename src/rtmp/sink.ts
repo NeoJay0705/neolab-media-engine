@@ -1,4 +1,12 @@
-export type CloseReason = "unpublished" | "disconnected" | "timeout" | "rejected" | "protocol_error";
+export type CloseReason =
+  | "unpublished"
+  | "disconnected"
+  | "timeout"
+  | "rejected"
+  | "protocol_error"
+  | "terminated"
+  | "max_duration"
+  | "shutdown";
 
 export interface IngestInfo {
   connectionId: string;
