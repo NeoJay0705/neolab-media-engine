@@ -16,7 +16,7 @@ const stdoutSink: LogSink = (line) => {
 };
 
 /** Field names that must never reach a log line (secrets). */
-const REDACTED_KEYS: ReadonlySet<string> = new Set(["streamKey", "secret", "hookSecret", "shieldSecret", "controlSecret", "authorization"]);
+const REDACTED_KEYS: ReadonlySet<string> = new Set(["streamKey", "secret", "hookSecret", "shieldSecret", "controlSecret", "metadataSecret", "authorization"]);
 
 /**
  * JSON-lines logger. ts, level and msg always win over caller-supplied fields of the same name.

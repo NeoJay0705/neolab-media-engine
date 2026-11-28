@@ -6,6 +6,7 @@ import { createLogger } from "../../src/log/index.js";
 import type { PipelineOutput } from "../../src/media/pipeline.js";
 
 export const CID = "conn-1";
+export const SID = "stream-1";
 
 export interface HlsFixture {
   config: Config;
@@ -59,7 +60,7 @@ export class Producer {
   ) {}
 
   init(version: number): void {
-    this.out.init(version, Buffer.from(`INIT-${version}`));
+    this.out.init(version, Buffer.from(`INIT-${version}`), { codecs: "avc1.64001f,mp4a.40.2", width: 640 + version, height: 360 });
   }
 
   /** The first segment is announced together with its first part, like the pipeline does. */

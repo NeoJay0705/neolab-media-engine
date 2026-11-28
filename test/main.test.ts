@@ -79,6 +79,7 @@ describe("main wiring", () => {
         hook: { url: hookUrl, secret: HOOK_SECRET, timeoutMs: 3000 },
         http: { host: "127.0.0.1", port: 0 },
         control: { host: "127.0.0.1", port: 0, secret: "CONTROLSECRET-main" },
+        metadata: { secret: "METADATASECRET-main" },
         events: { url: "http://127.0.0.1:1/events" },
         advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
         shutdown: { flushTimeoutMs: 500 },

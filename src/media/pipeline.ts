@@ -8,9 +8,22 @@ import { MediaError } from "./errors.js";
 import { buildInit, buildPart, VIDEO_TIMESCALE } from "./fmp4.js";
 import { parseAudioTag, parseVideoTag } from "./flv.js";
 
+/** Init segment description for the metadata stream (design P3 §3.1). */
+export interface InitInfo {
+  /** RFC 6381 codecs string, "<avc>,<aac>", e.g. "avc1.64001f,mp4a.40.2". */
+  codecs: string;
+  width: number;
+  height: number;
+}
+
+/** "avc1.PPCCLL" (profile, compatibility, level from the avcC, two lowercase hex digits each) + "mp4a.40.<objectType>". */
+export function codecString(avc: Pick<AvcConfig, "raw">, aac: Pick<AacConfig, "objectType">): string {
+  return `avc1.${avc.raw.subarray(1, 4).toString("hex")},mp4a.40.${aac.objectType}`;
+}
+
 export interface PipelineOutput {
   /** Before any segmentStart that uses it. */
-  init(version: number, bytes: Buffer): void;
+  init(version: number, bytes: Buffer, info: InitInfo): void;
   segmentStart(s: { msn: number; initVersion: number; discontinuity: boolean; programDateTime: number }): void;
   part(p: { msn: number; index: number; durationSec: number; independent: boolean; bytes: Buffer }): void;
   /** After each part except the final one. */
@@ -34,6 +47,7 @@ interface PendingSegment {
   discontinuity: boolean;
   programDateTime: number;
   initBytes: Buffer;
+  initInfo: InitInfo;
 }
 
 /** FLV tags -> fMP4 init / parts / segments (design §5, §6.1, §6.4). */
@@ -80,25 +94,32 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Media
   };
 
   let emittedInit = -1;
-  let builtInit: { version: number; bytes: Buffer } | null = null;
+  let builtInit: { version: number; bytes: Buffer; info: InitInfo } | null = null;
 
   const announce = (s: PendingSegment): void => {
     // A new init version is only ever created by a segment start, so init is emitted exactly when it first appears.
     if (s.initVersion !== emittedInit) {
-      output.init(s.initVersion, s.initBytes);
+      output.init(s.initVersion, s.initBytes, s.initInfo);
       emittedInit = s.initVersion;
     }
     output.segmentStart({ msn: s.msn, initVersion: s.initVersion, discontinuity: s.discontinuity, programDateTime: s.programDateTime });
   };
 
   function onSegmentStart(s: { msn: number; startDts: number; discontinuity: boolean }): void {
-    if (builtInit?.version !== initVersion) builtInit = { version: initVersion, bytes: buildInit(video!, audio!) };
+    if (builtInit?.version !== initVersion) {
+      builtInit = {
+        version: initVersion,
+        bytes: buildInit(video!, audio!),
+        info: { codecs: codecString(video!, audio!), width: video!.width, height: video!.height },
+      };
+    }
     const seg: PendingSegment = {
       msn: s.msn,
       initVersion,
       discontinuity: s.discontinuity,
       programDateTime: Math.round(anchor!.wall + (s.startDts - anchor!.dts) / 90),
       initBytes: builtInit.bytes,
+      initInfo: builtInit.info,
     };
     if (ready) announce(seg);
     else unannounced = seg;

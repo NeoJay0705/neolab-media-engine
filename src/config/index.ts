@@ -27,6 +27,15 @@ export interface ControlConfig {
   readonly secret: string;
 }
 
+export interface MetadataConfig {
+  readonly secret: string;
+  /** Batch is written when it holds this many messages (N). */
+  readonly batchMaxMessages: number;
+  /** ... or this long after the first queued message (T). */
+  readonly batchMaxWaitMs: number;
+  readonly noProgressTimeoutMs: number;
+}
+
 export interface EventsConfig {
   readonly url: string;
   readonly timeoutMs: number;
@@ -78,6 +87,7 @@ export interface Config {
   readonly http: HttpConfig;
   readonly hls: HlsConfig;
   readonly control: ControlConfig;
+  readonly metadata: MetadataConfig;
   readonly events: EventsConfig;
   readonly advertise: AdvertiseConfig;
   readonly shutdown: ShutdownConfig;
@@ -116,7 +126,7 @@ export function parseConfig(raw: unknown): Config {
   const problems: string[] = [];
   if (!isObj(raw)) throw new ConfigError(["config must be a JSON object"]);
 
-  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "events", "advertise", "shutdown"];
+  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown"];
   for (const k of Object.keys(raw)) {
     if (!topKeys.includes(k)) problems.push(`${k}: unknown key`);
   }
@@ -279,12 +289,19 @@ export function parseConfig(raw: unknown): Config {
     retentionMs: int(l, "hls", "retentionMs", 60000, 1),
   };
 
-  // control, events, advertise, shutdown
+  // control, metadata, events, advertise, shutdown
   const c = requiredSection("control", ["host", "port", "secret"]);
   const control: ControlConfig = {
     host: str(c, "control", "host", "0.0.0.0"),
     port: int(c, "control", "port", 8090, 0, 65535),
     secret: raw.control === undefined ? "" : str(c, "control", "secret", undefined),
+  };
+  const m = requiredSection("metadata", ["secret", "batchMaxMessages", "batchMaxWaitMs", "noProgressTimeoutMs"]);
+  const metadata: MetadataConfig = {
+    secret: raw.metadata === undefined ? "" : str(m, "metadata", "secret", undefined),
+    batchMaxMessages: int(m, "metadata", "batchMaxMessages", 100, 1, 10000),
+    batchMaxWaitMs: int(m, "metadata", "batchMaxWaitMs", 20, 1, 60000),
+    noProgressTimeoutMs: int(m, "metadata", "noProgressTimeoutMs", 30000, 1000, MAX_TIMER_MS),
   };
   const e = requiredSection("events", ["url", "timeoutMs", "bufferSize"]);
   const events: EventsConfig = {
@@ -314,6 +331,7 @@ export function parseConfig(raw: unknown): Config {
     http: Object.freeze(http),
     hls: Object.freeze(hls),
     control: Object.freeze(control),
+    metadata: Object.freeze(metadata),
     events: Object.freeze(events),
     advertise: Object.freeze(advertise),
     shutdown: Object.freeze(shutdown),

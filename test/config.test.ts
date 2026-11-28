@@ -14,6 +14,7 @@ function write(obj: unknown): string {
 }
 const p2 = () => ({
   control: { secret: "c" },
+  metadata: { secret: "m" },
   events: { url: "http://127.0.0.1:1/events" },
   advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
 });
@@ -48,6 +49,7 @@ describe("loadConfig", () => {
       http: { host: "0.0.0.0", port: 8080 },
       hls: { partTargetMs: 500, segmentTargetMs: 2000, maxSegmentDurationSec: 12, extraWindowSegments: 0, retentionMs: 60000 },
       control: { host: "0.0.0.0", port: 8090, secret: "change-me" },
+      metadata: { secret: "change-me", batchMaxMessages: 100, batchMaxWaitMs: 20, noProgressTimeoutMs: 30000 },
       events: { url: "http://127.0.0.1:3000/events", timeoutMs: 3000, bufferSize: 10000 },
       advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
       shutdown: { flushTimeoutMs: 5000 },
@@ -121,7 +123,7 @@ describe("loadConfig", () => {
 
   it("lists every problem at once", () => {
     const m = problems({ nodeId: "!", rtmp: { port: -1 }, hook: {}, extra: 1 });
-    for (const f of ["nodeId", "rtmp.port", "hook.url", "hook.secret", "extra", "control: required", "events: required", "advertise: required"]) expect(m).toContain(f);
+    for (const f of ["nodeId", "rtmp.port", "hook.url", "hook.secret", "extra", "control: required", "metadata: required", "events: required", "advertise: required"]) expect(m).toContain(f);
   });
 
   it("applies P2 defaults for a minimal config", () => {
@@ -170,6 +172,33 @@ describe("loadConfig", () => {
     expect(problems({ ...base(), shutdown: { flushTimeoutMs: big } })).toContain("shutdown.flushTimeoutMs");
     expect(problems({ ...base(), control: { secret: "c", port: 65536 } })).toContain("control.port");
     expect(() => loadConfig(write({ ...base(), rtmp: { maxConnectionDurationMs: 2147483647 } }))).not.toThrow();
+  });
+
+  it("V8: metadata section is required, secret mandatory, defaults applied", () => {
+    const { metadata: _m, ...noMetadata } = base();
+    expect(problems(noMetadata)).toContain("metadata: required");
+    expect(problems({ ...base(), metadata: {} })).toContain("metadata.secret");
+    expect(problems({ ...base(), metadata: { secret: "" } })).toContain("metadata.secret");
+    expect(problems({ ...base(), metadata: { secret: "m", extra: 1 } })).toContain("metadata.extra");
+    expect(loadConfig(write(base())).metadata).toEqual({ secret: "m", batchMaxMessages: 100, batchMaxWaitMs: 20, noProgressTimeoutMs: 30000 });
+  });
+
+  it("V8: metadata numeric bounds", () => {
+    const m = (o: Record<string, unknown>) => ({ ...base(), metadata: { secret: "m", ...o } });
+    const accepted = (o: Record<string, unknown>) => loadConfig(write(m(o))).metadata;
+    expect(accepted({ batchMaxMessages: 1, batchMaxWaitMs: 1, noProgressTimeoutMs: 1000 })).toMatchObject({ batchMaxMessages: 1, batchMaxWaitMs: 1, noProgressTimeoutMs: 1000 });
+    expect(accepted({ batchMaxMessages: 10000, batchMaxWaitMs: 60000, noProgressTimeoutMs: 2147483647 })).toMatchObject({ batchMaxMessages: 10000, batchMaxWaitMs: 60000, noProgressTimeoutMs: 2147483647 });
+    for (const [k, bad] of [
+      ["batchMaxMessages", 0],
+      ["batchMaxMessages", 10001],
+      ["batchMaxMessages", 1.5],
+      ["batchMaxWaitMs", 0],
+      ["batchMaxWaitMs", 60001],
+      ["noProgressTimeoutMs", 999],
+      ["noProgressTimeoutMs", 2147483648],
+    ] as const) {
+      expect(problems(m({ [k]: bad }))).toContain(`metadata.${k}`);
+    }
   });
 
   it("rejects events.bufferSize 0", () => {

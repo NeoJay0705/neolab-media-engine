@@ -141,7 +141,7 @@ describe("events: order, seq, wire format", () => {
     const r = await receiver((_q, res) => setTimeout(() => res.writeHead(204).end(), 5));
     await r.listen();
     const { sender } = makeSender(r.url);
-    sender.nodeUp({ media: "https://m.example", control: "http://c.example" });
+    sender.nodeUp({ media: "https://m.example", control: "http://c.example", metadata: "http://c.example/v1/metadata/subscribe" });
     const total = 345;
     for (let i = 1; i < total; i++) {
       const k = i % 4;
@@ -171,7 +171,7 @@ describe("events: order, seq, wire format", () => {
       const keys = Object.keys(e).sort();
       if (e.type === "node_up") {
         expect(keys).toEqual([...common, "endpoints"].sort());
-        expect(e.endpoints).toEqual({ media: "https://m.example", control: "http://c.example" });
+        expect(e.endpoints).toEqual({ media: "https://m.example", control: "http://c.example", metadata: "http://c.example/v1/metadata/subscribe" });
       } else if (e.type === "closed") {
         expect(keys).toEqual([...common, "connectionId", "reason", "streamId"].sort());
         expect(e.reason).toBe("unpublished");
@@ -189,7 +189,7 @@ describe("events: order, seq, wire format", () => {
     const r = await receiver();
     await r.listen();
     const { sender } = makeSender(r.url);
-    sender.nodeUp({ media: "m", control: "c" });
+    sender.nodeUp({ media: "m", control: "c", metadata: "x" });
     sender.ready(snap(1));
     sender.closed(snap(1), "disconnected");
     await new Promise((res) => setTimeout(res, 300));
@@ -207,7 +207,7 @@ describe("events: retry", () => {
     const r = await receiver((_q, res, n) => res.writeHead(n <= 2 ? 500 : 200).end());
     await r.listen();
     const { sender } = makeSender(r.url);
-    sender.nodeUp({ media: "m", control: "c" });
+    sender.nodeUp({ media: "m", control: "c", metadata: "x" });
     sender.ready(snap(1));
     sender.start();
     await until(() => r.requests.length >= 3);
@@ -223,7 +223,7 @@ describe("events: retry", () => {
   it("retries after connection refused and delivers once the receiver is up", async () => {
     const r = await receiver();
     const { sender, lines } = makeSender(r.url);
-    sender.nodeUp({ media: "m", control: "c" });
+    sender.nodeUp({ media: "m", control: "c", metadata: "x" });
     sender.ready(snap(1));
     sender.start();
     await until(() => warnings(lines, "events_delivery_failed").length > 1);
@@ -243,7 +243,7 @@ describe("events: retry", () => {
     });
     await r.listen();
     const { sender } = makeSender(r.url);
-    sender.nodeUp({ media: "m", control: "c" });
+    sender.nodeUp({ media: "m", control: "c", metadata: "x" });
     sender.start();
     await until(() => r.requests.length >= 3);
     ok = true;
@@ -297,7 +297,7 @@ describe("events: flush", () => {
     const r = await receiver(() => undefined); // hang
     await r.listen();
     const { sender } = makeSender(r.url, {}, { timeoutMs: 30000 });
-    sender.nodeUp({ media: "m", control: "c" });
+    sender.nodeUp({ media: "m", control: "c", metadata: "x" });
     sender.start();
     await until(() => r.requests.length >= 1);
     const t0 = Date.now();
@@ -314,14 +314,22 @@ describe("events: flush", () => {
 
   it("is bounded with the receiver down", async () => {
     const r = await receiver();
+    // "Down" = the port is bound (so it cannot be taken by someone else meanwhile) but every connection is dropped before
+    // any HTTP request is read; "up" later = the same server starts serving, without re-binding a released port.
+    let down = true;
+    r.server.on("connection", (socket) => {
+      if (down) socket.destroy();
+    });
+    await r.listen();
     const { sender, lines } = makeSender(r.url, { initialBackoffMs: 500, maxBackoffMs: 10000 });
-    sender.nodeUp({ media: "m", control: "c" });
+    sender.nodeUp({ media: "m", control: "c", metadata: "x" });
     sender.start();
     await until(() => warnings(lines, "events_delivery_failed").length >= 1);
+    expect(r.requests.length).toBe(0);
     const t0 = Date.now();
     await sender.flush(1000);
     expect(Date.now() - t0).toBeLessThan(2000);
-    await r.listen();
+    down = false; // the receiver comes up after the flush
     sender.ready(snap(1));
     await new Promise((res) => setTimeout(res, 300));
     expect(r.requests.length).toBe(0);
@@ -331,7 +339,7 @@ describe("events: flush", () => {
     const r = await receiver((_q, res, n) => res.writeHead(n === 1 ? 500 : 200).end());
     await r.listen();
     const { sender } = makeSender(r.url, { initialBackoffMs: 5000, maxBackoffMs: 5000 });
-    sender.nodeUp({ media: "m", control: "c" });
+    sender.nodeUp({ media: "m", control: "c", metadata: "x" });
     sender.ready(snap(1));
     sender.start();
     await until(() => r.requests.length >= 1);
@@ -349,7 +357,7 @@ describe("events: flush", () => {
     const r = await receiver();
     await r.listen();
     const a = makeSender(r.url).sender;
-    a.nodeUp({ media: "m", control: "c" });
+    a.nodeUp({ media: "m", control: "c", metadata: "x" });
     await a.flush(1000);
     const b = makeSender(r.url).sender;
     b.start();

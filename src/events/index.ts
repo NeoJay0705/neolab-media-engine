@@ -14,7 +14,7 @@ export interface EventCommon {
 }
 export interface NodeUpEvent extends EventCommon {
   type: "node_up";
-  endpoints: { media: string; control: string };
+  endpoints: { media: string; control: string; metadata: string };
 }
 export interface StreamEvent extends EventCommon {
   type: "ready" | "stalled" | "recovered";
@@ -80,8 +80,8 @@ export class EventSender {
     };
   }
 
-  nodeUp(endpoints: { media: string; control: string }): void {
-    this.emit({ type: "node_up", endpoints: { media: endpoints.media, control: endpoints.control } });
+  nodeUp(endpoints: { media: string; control: string; metadata: string }): void {
+    this.emit({ type: "node_up", endpoints: { media: endpoints.media, control: endpoints.control, metadata: endpoints.metadata } });
   }
   ready(s: Snapshot): void {
     this.stream("ready", s);

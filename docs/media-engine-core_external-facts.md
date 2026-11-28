@@ -23,6 +23,7 @@ Status: verified for requirements §13. Sources: OBS Studio source at tag `32.2.
 | N2 | A raw TLS TCP server (`tls.createServer`) works for RTMPS-style ingest | PASS |
 | N3 | `net` `listen({reusePort: true})` lets two processes share a port (connections split 10/10 over 20 connections). Without it, the second process gets `EADDRINUSE` | PASS |
 | N4 | `worker_threads`: a `net.Socket` cannot be posted to a worker, with or without `transferList`. `SharedArrayBuffer` plus `Atomics.waitAsync`/`notify` works. A `MessageChannel` port transferred to workers allows direct worker-to-worker messages | PASS |
+| N5 | `http.createServer({ requestTimeout: 1000, headersTimeout: 500 })`: after the request body is complete, a chunked response that keeps writing for 3.5 s ends normally (not cut by `requestTimeout`) | PASS |
 
 ## 3. Tooling
 

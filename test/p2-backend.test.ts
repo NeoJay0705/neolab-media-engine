@@ -93,6 +93,7 @@ async function startNodeOnce(o: NodeOptions): Promise<Node> {
       http: { host: "127.0.0.1", port: 0 },
       hook: { url: o.hookUrl, secret: HOOK_SECRET, timeoutMs: 3000 },
       control: { host: "127.0.0.1", port: controlPort, secret: CONTROL_SECRET },
+      metadata: { secret: "METADATASECRET-backend" },
       events: { url: o.eventsUrl, ...o.events },
       advertise: { mediaUrl: "http://media.test:8080", controlUrl: `http://127.0.0.1:${controlPort}` },
       shutdown: { flushTimeoutMs: 1000 },

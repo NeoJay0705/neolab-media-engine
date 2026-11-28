@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { renderPlaylist } from "../src/hls/playlist.js";
 import { HlsStore } from "../src/hls/store.js";
-import { createMediaPipeline, type PipelineOutput } from "../src/media/pipeline.js";
+import { parseAudioSpecificConfig } from "../src/media/aac.js";
+import { codecString, createMediaPipeline, type PipelineOutput } from "../src/media/pipeline.js";
 import {
   digest, feed, ffmpegDecode, ffmpegFlv, ffprobeStreams, HLS, readFlv, recorder, type Ev, type FlvTag,
 } from "./helpers/media.js";
@@ -278,12 +279,56 @@ describe("V5: codec config change", () => {
   });
 });
 
+describe("V8: codec string", () => {
+  const avcc = (p: number, c: number, l: number) => ({ raw: Buffer.from([1, p, c, l, 0xff, 0xe1]) });
+  const aac = (asc: number[]) => parseAudioSpecificConfig(Buffer.from(asc));
+
+  it("avc1 from profile / compatibility / level, zero-padded lowercase hex", () => {
+    expect(codecString(avcc(0x64, 0x00, 0x1f), aac([0x12, 0x10]))).toBe("avc1.64001f,mp4a.40.2");
+    expect(codecString(avcc(0x42, 0xe0, 0x0a), aac([0x12, 0x10]))).toBe("avc1.42e00a,mp4a.40.2");
+  });
+
+  it("mp4a.40.<objectType>: plain and escaped (objectType 31 -> 32 + 10 = 42)", () => {
+    expect(aac([0x12, 0x10]).objectType).toBe(2);
+    expect(codecString(avcc(0x64, 0, 0x1f), aac([0x12, 0x10]))).toBe("avc1.64001f,mp4a.40.2");
+    // 11111 001010 0100 0010: escape, 6-bit extension 10, 44100 Hz, 2 channels
+    const ext = aac([0xf9, 0x48, 0x40]);
+    expect(ext.objectType).toBe(42);
+    expect(codecString(avcc(0x64, 0, 0x1f), ext)).toBe("avc1.64001f,mp4a.40.42");
+  });
+});
+
+describe("V8: pipeline init info", () => {
+  const CODECS = /^avc1\.[0-9a-f]{6},mp4a\.40\.\d+$/;
+
+  it("the first init carries codecs and the SPS size", () => {
+    const { rec } = run(a);
+    const inits = rec.of("init");
+    expect(inits).toHaveLength(1);
+    expect(inits[0]!.info.codecs).toMatch(CODECS);
+    expect(inits[0]!.info).toMatchObject({ width: 320, height: 240 });
+  });
+
+  it("a codec config change passes the info of the new init", () => {
+    const rec = recorder();
+    const sink = createMediaPipeline({ hls: HLS, logger: rec.logger, output: rec.output, now: () => NOW }, rec.ctl);
+    feed(sink, a);
+    feed(sink, b, Math.max(...a.map((t) => t.ts)) + 100);
+    sink.close("unpublished");
+    const inits = rec.of("init");
+    expect(inits.map((i) => i.version)).toEqual([0, 1]);
+    expect(inits[0]!.info).toMatchObject({ width: 320, height: 240 });
+    expect(inits[1]!.info).toMatchObject({ width: 640, height: 360 });
+    for (const i of inits) expect(i.info.codecs).toMatch(CODECS);
+  });
+});
+
 describe("V5: live playlist across a codec config change (pipeline -> store -> renderer)", () => {
   const SEG_TAGS = ["#EXT-X-DISCONTINUITY", "#EXT-X-MAP:", "#EXT-X-PROGRAM-DATE-TIME:"];
 
   it("every live playlist has exactly one PRELOAD-HINT and no segment tags without a following part; the hint is produced", async () => {
     const store = new HlsStore({ hls: HLS, now: () => NOW });
-    const out = store.output("c1");
+    const out = store.output("c1", "s1");
     const rec = recorder();
     const hinted: { msn: number; index: number }[] = [];
     const produced = new Set<string>();
@@ -320,7 +365,7 @@ describe("V5: live playlist across a codec config change (pipeline -> store -> r
     };
 
     const wrapped: PipelineOutput = {
-      init: (v, b) => { rec.output.init(v, b); out.init(v, b); },
+      init: (v, b, i) => { rec.output.init(v, b, i); out.init(v, b, i); },
       segmentStart: (e) => { rec.output.segmentStart(e); out.segmentStart(e); },
       part: (e) => { rec.output.part(e); out.part(e); produced.add(`${e.msn}.${e.index}`); },
       hint: (e) => { rec.output.hint(e); hinted.push(e); out.hint(e); },

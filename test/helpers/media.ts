@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Config } from "../../src/config/index.js";
 import { createLogger, type Logger } from "../../src/log/index.js";
-import type { PipelineOutput } from "../../src/media/pipeline.js";
+import type { InitInfo, PipelineOutput } from "../../src/media/pipeline.js";
 import type { SinkControl } from "../../src/rtmp/sink.js";
 
 export const HLS: Config["hls"] = {
@@ -57,7 +57,7 @@ export function ffmpegFlv(
 }
 
 export type Ev =
-  | { e: "init"; version: number; bytes: Buffer }
+  | { e: "init"; version: number; bytes: Buffer; info: InitInfo }
   | { e: "segmentStart"; msn: number; initVersion: number; discontinuity: boolean; programDateTime: number }
   | { e: "part"; msn: number; index: number; durationSec: number; independent: boolean; bytes: Buffer }
   | { e: "hint"; msn: number; index: number }
@@ -80,7 +80,7 @@ export function recorder(): Recorder {
   const events: Ev[] = [];
   const logs: Record<string, unknown>[] = [];
   const output: PipelineOutput = {
-    init: (version, bytes) => events.push({ e: "init", version, bytes }),
+    init: (version, bytes, info) => events.push({ e: "init", version, bytes, info }),
     segmentStart: (s) => events.push({ e: "segmentStart", ...s }),
     part: (p) => events.push({ e: "part", ...p }),
     hint: (n) => events.push({ e: "hint", ...n }),

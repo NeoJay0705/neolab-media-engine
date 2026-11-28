@@ -4,10 +4,12 @@ import type { AddressInfo } from "node:net";
 import type { Config } from "../config/index.js";
 import { closeHttpServer } from "../http/close.js";
 import type { Logger } from "../log/index.js";
+import { MAX_SUBSCRIBE_BODY_BYTES, type MetadataHub } from "../metadata/index.js";
 import type { RtmpServer } from "../rtmp/server.js";
 
 /*
- * Control listener (design §5): health endpoints (no authentication) and the control API (bearer control.secret).
+ * Control listener (design §5): health endpoints (no authentication), the control API (bearer control.secret) and the
+ * metadata subscribe route (bearer metadata.secret, P3 design §6.1).
  */
 
 export type DrainMode = null | "api" | "signal";
@@ -48,6 +50,7 @@ export interface ControlServerOptions {
   logger: Logger;
   rtmp: Pick<RtmpServer, "list" | "get" | "terminate">;
   drain: DrainState;
+  metadata: Pick<MetadataHub, "handleSubscribe">;
 }
 
 export interface ControlServer {
@@ -93,12 +96,14 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+export const SUBSCRIBE_PATH = "/v1/metadata/subscribe";
 const ROUTE_ID = /^\/v1\/connections\/([^/]+)$/;
 const ROUTE_TERMINATE = /^\/v1\/connections\/([^/]+)\/terminate$/;
 
 export function createControlServer(opts: ControlServerOptions): ControlServer {
-  const { config, nodeId, bootId, logger, rtmp, drain } = opts;
-  const authorized = bearerCheck(config.control.secret);
+  const { config, nodeId, bootId, logger, rtmp, drain, metadata } = opts;
+  const authorizedControl = bearerCheck(config.control.secret);
+  const authorizedMetadata = bearerCheck(config.metadata.secret);
 
   const idOf = (raw: string): string => {
     try {
@@ -133,6 +138,10 @@ export function createControlServer(opts: ControlServerOptions): ControlServer {
     const method = req.method ?? "";
     const notAllowed = (allow: string): void => error(res, 405, "method_not_allowed", { Allow: allow });
     let m: RegExpExecArray | null;
+    if (pathname === SUBSCRIBE_PATH) {
+      if (method !== "POST") return notAllowed("POST");
+      return metadata.handleSubscribe(req, res);
+    }
     if (pathname === "/v1/node/draining") {
       if (method !== "PUT") return notAllowed("PUT");
       return handleDraining(req, res);
@@ -167,9 +176,11 @@ export function createControlServer(opts: ControlServerOptions): ControlServer {
       if (pathname === "/health/live") return send(res, 200, { status: "live" });
       return drain.mode === null ? send(res, 200, { status: "ready" }) : error(res, 503, "draining");
     }
+    const subscribe = pathname === SUBSCRIBE_PATH;
+    const authorized = subscribe ? authorizedMetadata : authorizedControl;
     if (!authorized(req.headers.authorization)) return error(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });
     const len = req.headers["content-length"];
-    if (len !== undefined && Number(len) > MAX_BODY_BYTES) return error(res, 413, "payload_too_large", { Connection: "close" });
+    if (len !== undefined && Number(len) > (subscribe ? MAX_SUBSCRIBE_BODY_BYTES : MAX_BODY_BYTES)) return error(res, 413, "payload_too_large", { Connection: "close" });
     if (pathname === null) return error(res, 400, "bad_request");
     await route(req, res, pathname);
   };

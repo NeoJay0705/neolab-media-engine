@@ -96,6 +96,7 @@ function spawnNode(config: Record<string, unknown>): Node {
 const baseConfig = (receiver: Receiver, extra: Record<string, unknown>): Record<string, unknown> => ({
   hook: { url: "http://127.0.0.1:1/hook", secret: HOOK_SECRET, timeoutMs: 3000 },
   control: { host: "127.0.0.1", port: 0, secret: CONTROL_SECRET },
+  metadata: { secret: "METADATASECRET-tls" },
   events: { url: receiver.url },
   advertise: ADVERTISE,
   shutdown: { flushTimeoutMs: 1000 },

@@ -1,0 +1,7 @@
+{
+  "listen": { "host": "127.0.0.1", "port": 8081 },
+  "metadataUrl": "http://127.0.0.1:8090/v1/metadata/subscribe",
+  "metadataSecret": "change-me",
+  "mediaUrl": "http://127.0.0.1:8080",
+  "filter": { "shard": { "k": 0, "n": 1 } }
+}

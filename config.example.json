@@ -31,6 +31,12 @@
     "port": 8090,
     "secret": "change-me"
   },
+  "metadata": {
+    "secret": "change-me",
+    "batchMaxMessages": 100,
+    "batchMaxWaitMs": 20,
+    "noProgressTimeoutMs": 30000
+  },
   "events": {
     "url": "http://127.0.0.1:3000/events",
     "timeoutMs": 3000,

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { bytesOf, CID, get, lines, Producer, startHls, tick, type HlsFixture, type Res } from "./helpers/hls.js";
+import { bytesOf, CID, get, lines, Producer, SID, startHls, tick, type HlsFixture, type Res } from "./helpers/hls.js";
 import { waitFor } from "./helpers/harness.js";
 
 let fx: HlsFixture | undefined;
@@ -10,7 +10,7 @@ afterEach(async () => {
 
 async function setup(hls: Record<string, number> = {}): Promise<{ f: HlsFixture; p: Producer; url: (f: string) => string }> {
   fx = await startHls(hls);
-  const p = new Producer(fx.store.output(CID));
+  const p = new Producer(fx.store.output(CID, SID));
   return { f: fx, p, url: (file) => `/live/${CID}/${file}` };
 }
 
@@ -486,7 +486,7 @@ describe("V3 window (§6.2)", () => {
 describe("V3 close behavior (§6.4) and retention", () => {
   it("held playlist requests get the final playlist, held part requests get 404 no-store; ENDLIST, no hint", async () => {
     const { f, p, url } = await setup({ holdTimeoutMs: 20000 });
-    const out = f.store.output(CID);
+    const out = f.store.output(CID, SID);
     p.upTo(1);
     p.part(1, 0);
     p.hint(1, 1);
@@ -519,7 +519,7 @@ describe("V3 close behavior (§6.4) and retention", () => {
 
   it("closed before ready: every request is 404 at once and the state is gone", async () => {
     const { f, p, url } = await setup();
-    const out = f.store.output(CID);
+    const out = f.store.output(CID, SID);
     p.init(0); // the pipeline emits nothing else before ready
     out.end();
     for (const file of [PL, "init-0.mp4", "seg-0.m4s", "part-0.0.m4s"]) {
@@ -532,13 +532,13 @@ describe("V3 close behavior (§6.4) and retention", () => {
 
   it("closed before ready: a held request cannot exist; closing with nothing at all is harmless", async () => {
     const { f } = await setup();
-    f.store.output("never-started").end();
+    f.store.output("never-started", SID).end();
     expect(f.store.size).toBe(0);
   });
 
   it("after retention the output returns 404 no-store, and the state is removed", async () => {
     const { f, p, url } = await setup({ retentionMs: 250 });
-    const out = f.store.output(CID);
+    const out = f.store.output(CID, SID);
     p.upTo(1);
     p.complete(1, 2, { last: true });
     out.end();
@@ -555,10 +555,10 @@ describe("V3 close behavior (§6.4) and retention", () => {
 
   it("two connections are isolated; ending one does not affect the other", async () => {
     const { f, p, url } = await setup();
-    const p2 = new Producer(f.store.output("conn-2"));
+    const p2 = new Producer(f.store.output("conn-2", SID));
     p.upTo(1);
     p2.upTo(1);
-    f.store.output(CID).end();
+    f.store.output(CID, SID).end();
     expect((await get(f.base, url(PL))).text).toContain("#EXT-X-ENDLIST");
     const other = await get(f.base, `/live/conn-2/${PL}`);
     expect(other.text).not.toContain("#EXT-X-ENDLIST");

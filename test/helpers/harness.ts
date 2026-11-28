@@ -11,6 +11,7 @@ export const HOOK_SECRET = "HOOKSECRET-d41d8cd9";
 /** The P2 sections that every valid config needs (fake values). */
 export const P2_REQUIRED = {
   control: { host: "127.0.0.1", port: 0, secret: "CONTROLSECRET-test" },
+  metadata: { secret: "METADATASECRET-test" },
   events: { url: "http://127.0.0.1:1/events" },
   advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
 };
