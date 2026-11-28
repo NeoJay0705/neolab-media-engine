@@ -48,3 +48,21 @@ Open `http://127.0.0.1:8081/?src=http://127.0.0.1:8080/live/<connectionId>/llhls
 | Engine log | Contains no stream key and no hook secret |
 
 Record: the OBS version, the date, whether each row passed, and the observed latency.
+
+## 6. Record
+
+Run 1 — 2026-11-28, engine `0ff0cdb`, OBS Studio 32.2.0 (Linux):
+- **Setup:** OBS ran under Xvfb with a fresh profile; only the custom server and stream key were set. The source was a looping Media Source (test pattern plus a 440 Hz tone). Streaming was stopped through the obs-websocket `StopStream` request, which runs the same stop path as the button. Playback was checked in headless Chrome.
+- **OBS defaults observed:** x264, 6000 kbps, keyint 250, 1024x640 at 30 fps; AAC 160 kbps, 48 kHz, stereo.
+
+| Check | Result |
+|---|---|
+| Publish accepted | PASS |
+| Video | PASS: 20.0 s of playback in 20 s; segments 8.333 s (250 frames) |
+| Audio | PASS: decoded audio bytes increased; segment mean volume −21.1 dB |
+| Page errors | PASS: no fatal errors |
+| Latency (recorded) | min 1.63 s, median 1.70 s, max 1.72 s |
+| Stop Streaming | PASS: `reason: unpublished`; playlist ends with `ENDLIST` and has no hint; the player reached the end |
+| Engine log | PASS: no stream key, no hook secret |
+
+Not covered: listening by ear, and a viewer joining mid-GOP.
