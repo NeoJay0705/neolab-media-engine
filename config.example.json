@@ -1,0 +1,27 @@
+{
+  "nodeId": "node-1",
+  "rtmp": {
+    "host": "0.0.0.0",
+    "port": 1935,
+    "idleTimeoutMs": 10000,
+    "startupTimeoutMs": 15000,
+    "noMediaTimeoutMs": 10000,
+    "maxMessageBytes": 8388608
+  },
+  "hook": {
+    "url": "http://127.0.0.1:3000/hook",
+    "secret": "change-me",
+    "timeoutMs": 3000
+  },
+  "http": {
+    "host": "0.0.0.0",
+    "port": 8080
+  },
+  "hls": {
+    "partTargetMs": 500,
+    "segmentTargetMs": 2000,
+    "maxSegmentDurationSec": 12,
+    "extraWindowSegments": 0,
+    "retentionMs": 60000
+  }
+}
