@@ -1,8 +1,10 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { startHookServer } from "../examples/hook-server/server.mjs";
+import { HOOK_SECRET, killChildren, spawnFfmpeg, STREAM_KEY, waitFor } from "./helpers/harness.js";
 
 const run = (...args: string[]) => spawnSync("node", ["dist/main.js", ...args], { encoding: "utf8" });
 const dir = mkdtempSync(join(tmpdir(), "main-"));
@@ -23,14 +25,105 @@ describe("main", () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("--config");
   });
+});
 
-  it("two starts log different bootIds and exit 0", () => {
-    const ids = [run("--config", "config.example.json"), run("--config", "config.example.json")].map((r) => {
-      expect(r.status).toBe(0);
-      const o = JSON.parse(r.stdout.trim());
-      expect(o).toMatchObject({ level: "info", msg: "engine starting", nodeId: "node-1" });
-      return o.bootId as string;
-    });
-    expect(ids[0]).not.toBe(ids[1]);
+async function pollPlaylist(url: string): Promise<string> {
+  const start = Date.now();
+  for (;;) {
+    const r = await fetch(url);
+    const t = await r.text();
+    if (r.status === 200 && t.includes("#EXT-X-PART")) return t;
+    if (Date.now() - start > 20000) throw new Error(`no playlist (status ${r.status})`);
+    await new Promise((res) => setTimeout(res, 100));
+  }
+}
+
+describe("main wiring", () => {
+  const children = new Set<ChildProcess>();
+  const hooks: Array<{ close(): Promise<void> }> = [];
+  afterEach(async () => {
+    await killChildren();
+    for (const c of children) c.kill("SIGKILL");
+    children.clear();
+    for (const h of hooks.splice(0)) await h.close();
   });
+
+  interface Main {
+    proc: ChildProcess;
+    out(): Record<string, unknown>[];
+    stdout(): string;
+    exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  }
+
+  function startMain(configPath: string): Main {
+    const proc = spawn("node", ["dist/main.js", "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
+    children.add(proc);
+    let out = "";
+    proc.stdout!.on("data", (d: Buffer) => (out += d.toString()));
+    const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => proc.on("close", (code, signal) => resolve({ code, signal })));
+    return {
+      proc,
+      out: () => out.split("\n").filter((l) => l !== "").map((l) => JSON.parse(l) as Record<string, unknown>),
+      stdout: () => out,
+      exit,
+    };
+  }
+
+  const writeConfig = (hookUrl: string): string => {
+    const p = join(dir, `cfg-${Math.random().toString(36).slice(2)}.json`);
+    writeFileSync(
+      p,
+      JSON.stringify({
+        nodeId: "node-main",
+        rtmp: { host: "127.0.0.1", port: 0 },
+        hook: { url: hookUrl, secret: HOOK_SECRET, timeoutMs: 3000 },
+        http: { host: "127.0.0.1", port: 0 },
+      }),
+    );
+    return p;
+  };
+
+  const ports = async (m: Main): Promise<{ http: number; rtmp: number }> => {
+    const http = await waitFor(() => m.out().find((l) => l.msg === "http listening"), 10000, "http listening");
+    const rtmp = await waitFor(() => m.out().find((l) => l.msg === "rtmp listening"), 10000, "rtmp listening");
+    return { http: http.port as number, rtmp: rtmp.port as number };
+  };
+
+  it("two starts log different bootIds, listen, and exit 0 on SIGTERM", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const m = startMain(writeConfig("http://127.0.0.1:1/hook"));
+      const p = await ports(m);
+      expect(p.http).toBeGreaterThan(0);
+      expect(p.rtmp).toBeGreaterThan(0);
+      const o = m.out();
+      expect(o[0]).toMatchObject({ level: "info", msg: "engine starting", nodeId: "node-main" });
+      ids.push(o[0]!.bootId as string);
+      expect(o.find((l) => l.msg === "http listening")).toMatchObject({ host: "127.0.0.1" });
+      m.proc.kill("SIGTERM");
+      expect(await m.exit).toEqual({ code: 0, signal: null });
+    }
+    expect(ids[0]).not.toBe(ids[1]);
+  }, 30000);
+
+  it("accepts an ffmpeg publish via the example hook, serves the playlist, exits 0 on SIGTERM (also while publishing)", async () => {
+    const hook = await startHookServer({ secret: HOOK_SECRET, keys: { [STREAM_KEY]: "stream-main" }, port: 0, host: "127.0.0.1" });
+    hooks.push(hook);
+    const m = startMain(writeConfig(`http://127.0.0.1:${hook.port}/`));
+    const p = await ports(m);
+    spawnFfmpeg(p.rtmp, STREAM_KEY);
+    const acc = await waitFor(() => m.out().find((l) => l.msg === "publish accepted"), 20000, "publish accepted");
+    expect(acc).toMatchObject({ streamId: "stream-main" });
+    const id = acc.connectionId as string;
+    const base = `http://127.0.0.1:${p.http}`;
+    const text = await pollPlaylist(`${base}/live/${id}/llhls.m3u8`);
+    expect(text).toContain("#EXT-X-PRELOAD-HINT");
+    const init = await fetch(`${base}/live/${id}/init-0.mp4`);
+    expect(init.status).toBe(200);
+    expect(m.stdout()).not.toContain(STREAM_KEY);
+    expect(m.stdout()).not.toContain(HOOK_SECRET);
+    m.proc.kill("SIGTERM");
+    expect(await m.exit).toEqual({ code: 0, signal: null });
+    expect(m.out().some((l) => l.msg === "engine stopping")).toBe(true);
+  }, 60000);
 });

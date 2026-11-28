@@ -1,7 +1,10 @@
 # P1 ingest-llhls — Tasks
 
 Status: CONFIRMED after read-only review (round 1); open choices decided from requirement first principles at the user's delegation. Design: `media-engine-core_P1-ingest-llhls_design.md`.
-Execution: tasks are implemented one at a time. Each task is accepted against its evidence before the next one starts. After acceptance, an independent read-only review and the public-repo pre-commit check are run; then the task is committed (no push).
+
+Implementation: T1–T5 done and accepted; phase review fixes applied. `npm test` 150 tests and `npm run test:e2e` pass. Manual OBS check: `media-engine-core_P1-ingest-llhls_runbook.md` (not yet run).
+
+Execution: tasks are implemented one at a time. Each task is accepted against its evidence before the next one starts. When all tasks of the phase are accepted, one independent read-only review and the public-repo pre-commit check are run over the whole phase; then the phase is committed (no push). T1 was committed separately before this rule was adopted.
 
 | Task | Content | Acceptance (evidence) |
 |---|---|---|

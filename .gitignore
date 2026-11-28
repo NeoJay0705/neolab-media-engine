@@ -8,3 +8,8 @@ coverage/
 *.key
 config.json
 .tmp/
+examples/hook-server/allow.json
+*.flv
+*.mp4
+*.m4s
+*.m3u8

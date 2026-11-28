@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- Example LL-HLS player page. FOR DEMOS AND MANUAL CHECKS ONLY (not a production player).
+     Usage: serve.mjs, then open  http://127.0.0.1:<port>/?src=<playlist URL>
+     Exposes window.__player = { fatalErrors, partLoads, latency } for browser automation. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>neolab-media-engine example player</title>
+  <style>
+    body { font-family: sans-serif; margin: 1rem; }
+    video { width: 640px; max-width: 100%; background: #000; display: block; }
+    pre { background: #f4f4f4; padding: .5rem; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <video id="video" muted autoplay playsinline controls></video>
+  <p>latency: <span id="latency">n/a</span> s</p>
+  <pre id="errors"></pre>
+  <script src="/hls.min.js"></script>
+  <script>
+    (function () {
+      var state = (window.__player = { fatalErrors: [], partLoads: 0, latency: null });
+      var errorsEl = document.getElementById("errors");
+      var latencyEl = document.getElementById("latency");
+      var src = new URLSearchParams(location.search).get("src");
+      if (!src) { errorsEl.textContent = "missing ?src=<playlist URL>"; return; }
+      if (!window.Hls || !Hls.isSupported()) { errorsEl.textContent = "hls.js is not supported in this browser"; return; }
+      var video = document.getElementById("video");
+      var hls = new Hls({ lowLatencyMode: true });
+      hls.on(Hls.Events.FRAG_LOADED, function (_e, data) { if (data.part) state.partLoads++; });
+      hls.on(Hls.Events.ERROR, function (_e, data) {
+        errorsEl.textContent += data.type + "/" + data.details + (data.fatal ? " (fatal)" : "") + "\n";
+        if (data.fatal) state.fatalErrors.push({ type: data.type, details: data.details });
+      });
+      hls.on(Hls.Events.MANIFEST_PARSED, function () { video.play().catch(function () {}); });
+      setInterval(function () {
+        var l = hls.latency;
+        state.latency = typeof l === "number" && isFinite(l) ? l : null;
+        latencyEl.textContent = state.latency === null ? "n/a" : state.latency.toFixed(2);
+      }, 500);
+      hls.loadSource(src);
+      hls.attachMedia(video);
+    })();
+  </script>
+</body>
+</html>

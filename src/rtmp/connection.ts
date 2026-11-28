@@ -1,0 +1,430 @@
+import type net from "node:net";
+import type { Config } from "../config/index.js";
+import { callHook, type HookResult } from "../admission/hook.js";
+import { newConnectionId } from "../identity/index.js";
+import type { Logger } from "../log/index.js";
+import { Amf0Error, decodeAll, encode, type Amf0Value } from "./amf0.js";
+import {
+  ChunkParser,
+  ChunkWriter,
+  MSG_ACK,
+  MSG_AGGREGATE,
+  MSG_AUDIO,
+  MSG_COMMAND_AMF0,
+  MSG_COMMAND_AMF3,
+  MSG_DATA_AMF0,
+  MSG_DATA_AMF3,
+  MSG_SET_CHUNK_SIZE,
+  MSG_SET_PEER_BANDWIDTH,
+  MSG_USER_CONTROL,
+  MSG_VIDEO,
+  MSG_WINDOW_ACK_SIZE,
+  type RtmpMessage,
+} from "./chunk.js";
+import { ProtocolError } from "./errors.js";
+import { ServerHandshake } from "./handshake.js";
+import type { CloseReason, MediaSink, SinkFactory } from "./sink.js";
+
+const OWN_WINDOW_ACK_SIZE = 5_000_000;
+const OWN_PEER_BANDWIDTH = 5_000_000;
+const OWN_CHUNK_SIZE = 4096;
+const FLUSH_GRACE_MS = 2000;
+const MESSAGE_STREAM_ID = 1;
+/** Max bytes queued in the socket's write buffer before the peer is considered too slow. */
+const MAX_WRITE_BACKLOG = 256 * 1024;
+
+const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+const CSID_CONTROL = 2;
+const CSID_COMMAND = 3;
+const CSID_STREAM = 5;
+
+const UC_STREAM_BEGIN = 0;
+const UC_PING_REQUEST = 6;
+const UC_PING_RESPONSE = 7;
+
+export interface ConnectionDeps {
+  config: Config;
+  nodeId: string;
+  bootId: string;
+  logger: Logger;
+  sinkFactory: SinkFactory;
+  /** Called once the underlying socket has actually closed. */
+  onClosed: (conn: RtmpConnection) => void;
+}
+
+export class RtmpConnection {
+  private readonly cfg: Config;
+  private readonly log: Logger;
+  private readonly remoteAddress: string;
+  private readonly handshake = new ServerHandshake();
+  private readonly parser: ChunkParser;
+  private readonly writer = new ChunkWriter();
+  private readonly hookAbort = new AbortController();
+
+  private handshaken = false;
+  private closed = false;
+  private closeReason: CloseReason | undefined;
+
+  private connectionId: string | undefined;
+  private streamId: string | undefined;
+  private app: string | undefined;
+  private connected = false;
+  private streamCreated = false;
+  private publishReceived = false;
+  private admitted = false;
+  private isReady = false;
+
+  private sink: MediaSink | undefined;
+  private idleTimer: NodeJS.Timeout | undefined;
+  private startupTimer: NodeJS.Timeout | undefined;
+  private noMediaTimer: NodeJS.Timeout | undefined;
+  private flushTimer: NodeJS.Timeout | undefined;
+
+  private receivedBytes = 0;
+  private peerWindow = 0;
+  private lastAckAt = 0;
+
+  constructor(
+    private readonly socket: net.Socket,
+    private readonly deps: ConnectionDeps,
+  ) {
+    this.cfg = deps.config;
+    this.log = deps.logger;
+    this.remoteAddress = socket.remoteAddress ?? "";
+    this.parser = new ChunkParser({
+      maxMessageBytes: this.cfg.rtmp.maxMessageBytes,
+      onMessage: (m) => this.onMessage(m),
+    });
+
+    socket.setNoDelay(true);
+    socket.on("data", (d: Buffer) => this.onData(d));
+    socket.on("end", () => this.close("disconnected", "peer_closed"));
+    socket.on("close", () => {
+      this.close("disconnected", "socket_closed");
+      if (this.flushTimer !== undefined) clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+      this.deps.onClosed(this);
+    });
+    socket.on("error", (e: NodeJS.ErrnoException) => this.close("disconnected", e.code ?? "socket_error"));
+    this.idleTimer = setTimeout(() => this.close("timeout", "idle"), this.cfg.rtmp.idleTimeoutMs);
+  }
+
+  /** Server shutdown: closes the connection and force-destroys the socket, also if it is still flushing. */
+  shutdown(): void {
+    this.close("disconnected", "shutdown");
+    this.socket.destroy();
+  }
+
+  // ------------------------------------------------------------ input
+
+  private onData(data: Buffer): void {
+    if (this.closed) return;
+    try {
+      this.receivedBytes += data.length;
+      if (!this.handshaken) {
+        const r = this.handshake.push(data);
+        if (r.reply !== undefined) this.sendRaw(r.reply);
+        if (!r.done) return;
+        this.handshaken = true;
+        this.parser.push(r.rest);
+      } else {
+        this.parser.push(data);
+      }
+      this.maybeAck();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  private fail(e: unknown): void {
+    if (e instanceof ProtocolError) {
+      this.close("protocol_error", e.message);
+    } else {
+      this.close("protocol_error", "internal_error");
+      this.log.error("internal error", { connectionId: this.connectionId, error: errMessage(e) });
+    }
+  }
+
+  private onMessage(msg: RtmpMessage): void {
+    if (this.closed) return;
+    try {
+      this.dispatch(msg);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  private dispatch(msg: RtmpMessage): void {
+    const p = msg.payload;
+    switch (msg.type) {
+      case MSG_ACK:
+        return;
+      case MSG_USER_CONTROL: {
+        if (p.length < 2) throw new ProtocolError("malformed User Control message");
+        if (p.readUInt16BE(0) === UC_PING_REQUEST) {
+          if (p.length < 6) throw new ProtocolError("malformed PingRequest");
+          const resp = Buffer.alloc(6);
+          resp.writeUInt16BE(UC_PING_RESPONSE, 0);
+          p.copy(resp, 2, 2, 6);
+          this.sendControl(MSG_USER_CONTROL, resp);
+        }
+        return;
+      }
+      case MSG_WINDOW_ACK_SIZE:
+        if (p.length < 4) throw new ProtocolError("malformed Window Acknowledgement Size");
+        this.peerWindow = p.readUInt32BE(0);
+        this.maybeAck();
+        return;
+      case MSG_SET_PEER_BANDWIDTH:
+        if (p.length < 5) throw new ProtocolError("malformed Set Peer Bandwidth");
+        return;
+      case MSG_COMMAND_AMF0:
+        this.onCommand(msg);
+        return;
+      case MSG_COMMAND_AMF3:
+      case MSG_DATA_AMF3:
+      case MSG_AGGREGATE:
+        throw new ProtocolError(`unsupported message type ${msg.type}`);
+      case MSG_DATA_AMF0:
+        return; // @setDataFrame onMetaData etc.: ignored
+      case MSG_AUDIO:
+      case MSG_VIDEO: {
+        const sink = this.sink;
+        if (!this.admitted || sink === undefined) throw new ProtocolError("media before admission");
+        this.noMediaTimer?.refresh();
+        if (msg.type === MSG_AUDIO) sink.onAudio(msg.timestamp, p);
+        else sink.onVideo(msg.timestamp, p);
+        return;
+      }
+      default:
+        this.log.debug("message ignored", { connectionId: this.connectionId, type: msg.type });
+    }
+  }
+
+  private maybeAck(): void {
+    if (this.closed || this.peerWindow === 0) return;
+    if (this.receivedBytes - this.lastAckAt >= this.peerWindow) {
+      this.lastAckAt = this.receivedBytes;
+      const b = Buffer.alloc(4);
+      b.writeUInt32BE(this.receivedBytes >>> 0);
+      this.sendControl(MSG_ACK, b);
+    }
+  }
+
+  // ------------------------------------------------------------ commands
+
+  private onCommand(msg: RtmpMessage): void {
+    let vals: Amf0Value[];
+    try {
+      vals = decodeAll(msg.payload);
+    } catch (e) {
+      if (e instanceof Amf0Error) throw new ProtocolError(`malformed AMF0 command: ${e.message}`);
+      throw e;
+    }
+    const name = vals[0];
+    const txn = vals[1];
+    if (typeof name !== "string" || typeof txn !== "number") throw new ProtocolError("malformed command");
+
+    if (name === "connect") {
+      if (this.connected) throw new ProtocolError("duplicate connect");
+      this.log.debug("rtmp command", { command: name });
+      const obj = vals[2];
+      const app = typeof obj === "object" && obj !== null && !Array.isArray(obj) && "app" in obj ? (obj as Record<string, unknown>).app : undefined;
+      if (typeof app !== "string") throw new ProtocolError("connect without app");
+      this.app = app;
+      this.connected = true;
+      this.onConnect(txn);
+      return;
+    }
+    if (!this.connected) throw new ProtocolError("command before connect");
+
+    switch (name) {
+      case "releaseStream":
+      case "FCPublish":
+        this.log.debug("rtmp command", { command: name });
+        if (txn > 0) this.sendCommand(CSID_COMMAND, 0, "_result", txn, null, undefined);
+        return;
+      case "createStream":
+        this.log.debug("rtmp command", { command: name });
+        if (this.streamCreated) throw new ProtocolError("duplicate createStream");
+        this.streamCreated = true;
+        this.sendCommand(CSID_COMMAND, 0, "_result", txn, null, MESSAGE_STREAM_ID);
+        return;
+      case "publish": {
+        this.log.debug("rtmp command", { command: name });
+        if (!this.streamCreated) throw new ProtocolError("publish before createStream");
+        if (this.publishReceived) throw new ProtocolError("duplicate publish");
+        const key = vals[3];
+        if (typeof key !== "string" || key === "") throw new ProtocolError("publish without name");
+        this.publishReceived = true;
+        this.startAdmission(key);
+        return;
+      }
+      case "FCUnpublish":
+      case "deleteStream":
+        this.log.debug("rtmp command", { command: name });
+        if (this.publishReceived) this.close("unpublished");
+        return;
+      default:
+        this.log.debug("unknown command ignored", { connectionId: this.connectionId, command: name.slice(0, 64) });
+    }
+  }
+
+  private onConnect(txn: number): void {
+    const u32 = (n: number): Buffer => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32BE(n);
+      return b;
+    };
+    this.sendControl(MSG_WINDOW_ACK_SIZE, u32(OWN_WINDOW_ACK_SIZE));
+    this.sendControl(MSG_SET_PEER_BANDWIDTH, Buffer.concat([u32(OWN_PEER_BANDWIDTH), Buffer.from([2])])); // 2 = dynamic
+    this.sendControl(MSG_SET_CHUNK_SIZE, u32(OWN_CHUNK_SIZE));
+    this.writer.chunkSize = OWN_CHUNK_SIZE;
+    this.sendCommand(
+      CSID_COMMAND,
+      0,
+      "_result",
+      txn,
+      { fmsVer: "FMS/3,0,1,123", capabilities: 31 },
+      {
+        level: "status",
+        code: "NetConnection.Connect.Success",
+        description: "Connection succeeded.",
+        objectEncoding: 0,
+      },
+    );
+  }
+
+  // ------------------------------------------------------------ admission
+
+  private startAdmission(streamKey: string): void {
+    const connectionId = newConnectionId();
+    this.connectionId = connectionId;
+    const app = this.app ?? "";
+    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+    // Stop all input: nothing already buffered may be processed before the hook settles.
+    this.parser.pause();
+    this.socket.pause();
+    void callHook(
+      this.cfg.hook,
+      { connectionId, nodeId: this.deps.nodeId, bootId: this.deps.bootId, app, streamKey, remoteAddress: this.remoteAddress },
+      this.hookAbort.signal,
+    ).then(
+      (r) => this.onAdmission(r, connectionId, app),
+      () => this.onAdmission({ allowed: false, detail: "hook_unreachable" }, connectionId, app),
+    );
+  }
+
+  private onAdmission(result: HookResult, connectionId: string, app: string): void {
+    if (this.closed) return;
+    try {
+      if (!result.allowed) {
+        this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
+          level: "error",
+          code: "NetStream.Publish.BadName",
+          description: "Publish rejected.",
+        });
+        this.close("rejected", result.detail, true);
+        return;
+      }
+      this.streamId = result.streamId;
+      const begin = Buffer.alloc(6);
+      begin.writeUInt16BE(UC_STREAM_BEGIN, 0);
+      begin.writeUInt32BE(MESSAGE_STREAM_ID, 2);
+      this.sendControl(MSG_USER_CONTROL, begin);
+      this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
+        level: "status",
+        code: "NetStream.Publish.Start",
+        description: "Publishing.",
+      });
+      this.admitted = true;
+      this.log.info("publish accepted", { connectionId, streamId: result.streamId, app });
+
+      this.sink = this.deps.sinkFactory(
+        { connectionId, streamId: result.streamId, app },
+        {
+          ready: () => {
+            this.isReady = true;
+            if (this.startupTimer !== undefined) clearTimeout(this.startupTimer);
+            this.startupTimer = undefined;
+          },
+          fail: (detail) => this.close("protocol_error", detail),
+        },
+      );
+      if (this.closed) {
+        // ctl.fail() was called while the factory was running.
+        this.callSinkClose(this.closeReason ?? "protocol_error");
+        return;
+      }
+      if (!this.isReady) {
+        this.startupTimer = setTimeout(() => this.close("timeout", "startup"), this.cfg.rtmp.startupTimeoutMs);
+      }
+      this.noMediaTimer = setTimeout(() => this.close("timeout", "no_media"), this.cfg.rtmp.noMediaTimeoutMs);
+      this.parser.resume();
+      if (!this.closed) this.socket.resume();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  // ------------------------------------------------------------ output
+
+  private sendRaw(buf: Buffer): void {
+    if (!this.socket.writable) return;
+    if (this.socket.writableLength + buf.length > MAX_WRITE_BACKLOG) {
+      this.close("disconnected", "write_backpressure");
+      return;
+    }
+    this.socket.write(buf);
+  }
+
+  private sendControl(type: number, payload: Buffer): void {
+    this.sendRaw(this.writer.write(CSID_CONTROL, type, 0, 0, payload));
+  }
+
+  private sendCommand(csid: number, streamId: number, ...values: Amf0Value[]): void {
+    this.sendRaw(this.writer.write(csid, MSG_COMMAND_AMF0, streamId, 0, encode(...values)));
+  }
+
+  // ------------------------------------------------------------ close
+
+  private callSinkClose(reason: CloseReason): void {
+    try {
+      this.sink?.close(reason);
+    } catch (e) {
+      this.log.error("sink close failed", { connectionId: this.connectionId, error: errMessage(e) });
+    }
+  }
+
+  /** Closes the connection. Only the first call has an effect (first cause wins). */
+  close(reason: CloseReason, detail?: string, flush = false): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.closeReason = reason;
+    for (const t of [this.idleTimer, this.startupTimer, this.noMediaTimer]) {
+      if (t !== undefined) clearTimeout(t);
+    }
+    this.idleTimer = this.startupTimer = this.noMediaTimer = undefined;
+    this.hookAbort.abort();
+    this.parser.pause();
+
+    if (flush && this.socket.writable) {
+      // Let the final onStatus reach the peer, then destroy.
+      this.socket.destroySoon();
+      this.flushTimer = setTimeout(() => this.socket.destroy(), FLUSH_GRACE_MS);
+      this.flushTimer.unref();
+    } else {
+      this.socket.destroy();
+    }
+
+    this.callSinkClose(reason);
+    this.log.log(reason === "protocol_error" ? "warn" : "info", "connection closed", {
+      ...(this.connectionId === undefined ? {} : { connectionId: this.connectionId }),
+      ...(this.streamId === undefined ? {} : { streamId: this.streamId }),
+      reason,
+      ...(detail === undefined ? {} : { detail }),
+    });
+  }
+}

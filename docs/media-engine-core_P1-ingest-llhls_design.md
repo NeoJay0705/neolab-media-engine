@@ -25,8 +25,8 @@ src/
   log/        JSON lines to stdout; the stream key and hook secret are never logged
   rtmp/       handshake, chunk demux/mux, AMF0, command state machine
   admission/  hook client
-  media/      FLV tag parsing, AVC/AAC config parsing (SPS → width/height), fMP4 writer
-  hls/        part/segment cutter, playlist model and rendering, held-request registry, in-memory store, retention
+  media/      FLV tag parsing, AVC/AAC config parsing (SPS → width/height), fMP4 writer, part/segment cutter, pipeline
+  hls/        playlist model and rendering, held-request registry, in-memory store, retention
   http/       routes, headers
   main.ts
 examples/hook-server/   R4.7 example hook (allow-list JSON: key → streamId); tests, load tests and demo only
@@ -152,14 +152,14 @@ Video frames before the first keyframe are dropped.
 
 - **Paths (R5.2, R5.4):** `/live/{connectionId}/llhls.m3u8`, `init-{v}.mp4`, `seg-{msn}.m4s`, `part-{msn}.{i}.m4s`. All playlist URIs are relative.
 - **Tags:**
-  - `EXT-X-VERSION`: the lowest version required by the tags used, per HLS spec (expected 6).
+  - `EXT-X-VERSION:6` (§8: `EXT-X-MAP` without I-FRAMES-ONLY needs 6; §6.2.1: not higher than needed).
   - `EXT-X-TARGETDURATION`.
   - `EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=<3×PART-TARGET>`.
   - `EXT-X-PART-INF`, `EXT-X-MEDIA-SEQUENCE`, `EXT-X-DISCONTINUITY-SEQUENCE`.
   - `EXT-X-MAP`: the active map is emitted before the first listed segment and again after each discontinuity.
   - `EXT-X-PROGRAM-DATE-TIME`: on the first listed segment and after each discontinuity.
   - `EXT-X-PRELOAD-HINT`.
-- **Part listing:** `EXT-X-PART` tags are listed for the open segment and for the most recent complete segments, as the HLS spec requires. The exact minimum is cited in code.
+- **Part listing:** `EXT-X-PART` tags are listed for a segment while the media after it is ≤ 3 × TARGETDURATION (§6.2.2). Evicted parts and segments stay downloadable for 3 × TARGETDURATION after their tags are removed (§6.2.2).
 - **Window (invariants after every eviction):**
   - The remaining segments total ≥ 3 × TARGETDURATION (HLS spec minimum); the extra segment count is configurable.
   - `DISCONTINUITY-SEQUENCE` increases for each evicted discontinuity.
@@ -170,12 +170,13 @@ Video frames before the first keyframe are dropped.
 | Request | Behavior |
 |---|---|
 | Invalid parameters, or `_HLS_part` without `_HLS_msn` | 400 `no-store` |
-| `_HLS_msn` beyond the HLS spec limit (expected: last msn + 2) | 400 `no-store` |
+| `_HLS_msn` > last listed msn + 2, or `_HLS_part` beyond the Advance Part Limit (3 / PART-TARGET = 6) | 400 `no-store` (§6.2.5.2) |
 | `_HLS_msn` only | Held until segment msn is complete |
-| `_HLS_msn` + `_HLS_part` | Held until that part exists; released at once if segment msn completes with fewer parts, or if `ENDLIST` is added |
+| `_HLS_msn` + `_HLS_part` | Held until that part exists. A part index beyond the segment's final part is treated as part 0 of the next segment (§6.2.5.2) |
+| Any blocking parameters on a playlist that has `ENDLIST` | Ignored; the final playlist is returned (§6.2.5.2). Malformed values still get 400 |
 | Hinted, not-yet-produced part | Held until produced |
 | Any other unknown part or segment | 404 `no-store` |
-| Hold timeout (shared, configurable; default per HLS spec guidance, expected 3 × TARGETDURATION) | 503 `no-store` |
+| Hold timeout (shared, configurable; default 3 × TARGETDURATION, §6.2.5.2) | 503 `no-store` |
 | Client disconnects while held | The waiter and its timer are removed |
 
 ### 6.4 Connection close and retention
@@ -229,5 +230,7 @@ Not tested separately: AMF0 round trips, config parsing and other thin wrappers.
 - Secrets (the hook secret) live only in config files. The repository holds only `config.example.json` with fake values.
 
 ## 9. Review record
+
+Implementation (T4): spec values were verified against draft-pantos-hls-rfc8216bis-22, and the design above was updated where the spec differed (part beyond the final part, the evicted-part grace period, directives ignored after ENDLIST, version 6). The cutter closes a segment at a keyframe ≥ target − half a frame duration, to absorb ms rounding. Phase review fixes: the Advance Part Limit is measured from the last produced part, and already-satisfied requests are served first; a config-change flush emits the hint for part 0 of the next segment; the maximum-duration check includes the arriving frame's duration.
 
 Round 1 (independent read-only review): F1–F14 accepted. F4c was decided as "keep true timestamps; allow an overrun only for inter-frame gaps". Removed: `onMetaData` parsing, the P1 codec string, stream-key hashing in logs and configurable CORS. Kept: hook Bearer authentication (needed so the backend can authenticate the engine). V10 added; V1–V8 extended; T2–T4 acceptance re-ordered (tasks file).

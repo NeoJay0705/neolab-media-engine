@@ -8,10 +8,14 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && vitest run"
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts --reporter=verbose",
+    "test": "npm run build && npm run typecheck && vitest run"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
+    "hls.js": "1.7.4",
+    "playwright-core": "1.65.1",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
   }
