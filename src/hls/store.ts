@@ -19,6 +19,8 @@ export interface SegmentRec {
   complete: boolean;
   /** Seconds; final once `complete`. */
   durationSec: number;
+  /** Measured frames per second (design P5 D4); 0 = unknown. Set by `segmentEnd`; stays 0 for a segment completed by `end()`. */
+  frameRate: number;
 }
 
 export interface PlaylistView {
@@ -49,6 +51,8 @@ export interface SegmentSnapshot {
   durationSec: number;
   /** Complete segments only: round(bytes * 8 / durationSec), 0 when the duration is 0. */
   bitrate?: number;
+  /** Complete segments only: SegmentRec.frameRate. */
+  frameRate?: number;
   parts: PartSnapshot[];
 }
 
@@ -81,7 +85,7 @@ export type StoreChange =
   | { type: "part"; msn: number; index: number; durationSec: number; independent: boolean; bytes: number }
   | { type: "hint"; msn: number; index: number }
   /** mediaSequence / discontinuitySequence: the window after any eviction this segment end caused. */
-  | { type: "segmentEnd"; msn: number; durationSec: number; bitrate: number; mediaSequence: number; discontinuitySequence: number }
+  | { type: "segmentEnd"; msn: number; durationSec: number; bitrate: number; frameRate: number; mediaSequence: number; discontinuitySequence: number }
   | { type: "ended" };
 
 /**
@@ -194,7 +198,7 @@ export class ConnectionState {
           programDateTime: s.programDateTime,
           complete: s.complete,
           durationSec: s.durationSec,
-          ...(s.complete ? { bitrate: segmentBitrate(s) } : {}),
+          ...(s.complete ? { bitrate: segmentBitrate(s), frameRate: s.frameRate } : {}),
           parts: s.parts.map((p) => ({ index: p.index, durationSec: p.durationSec, independent: p.independent, bytes: p.bytes.length })),
         })),
         hint: v.hint === null ? null : { ...v.hint },
@@ -220,7 +224,7 @@ export class ConnectionState {
   }
 
   segmentStart(s: { msn: number; initVersion: number; discontinuity: boolean; programDateTime: number }): void {
-    this.window.push({ ...s, parts: [], complete: false, durationSec: 0 });
+    this.window.push({ ...s, parts: [], complete: false, durationSec: 0, frameRate: 0 });
   }
 
   /** Returns false when the segment is not in the window (nothing changed). */
@@ -238,11 +242,12 @@ export class ConnectionState {
   }
 
   /** Returns the completed segment (still valid after an eviction), undefined when it is not in the window. */
-  segmentEnd(e: { msn: number; durationSec: number }): SegmentRec | undefined {
+  segmentEnd(e: { msn: number; durationSec: number; frameRate: number }): SegmentRec | undefined {
     const seg = this.window.find((s) => s.msn === e.msn);
     if (!seg) return undefined;
     seg.complete = true;
     seg.durationSec = e.durationSec;
+    seg.frameRate = e.frameRate;
     this.lastCompleteMsn = Math.max(this.lastCompleteMsn, e.msn);
     this.evict();
     return seg;
@@ -398,6 +403,7 @@ export class HlsStore {
         msn: seg.msn,
         durationSec: seg.durationSec,
         bitrate: segmentBitrate(seg),
+        frameRate: seg.frameRate,
         mediaSequence: v.mediaSequence,
         discontinuitySequence: v.discontinuitySequence,
       });

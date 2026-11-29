@@ -68,19 +68,38 @@ describe("V2: exposition", () => {
   it("engine metric set: names, types and labels (§3), parsed strictly", () => {
     let mode: null | "api" | "signal" = null;
     let subs = [{ id: "s1", backlogBytes: 10, queuedMessages: 3, coalescing: true, pendingAgeSeconds: 1.5 }];
-    const m = createEngineMetrics({ connections: () => 2, drainMode: () => mode, subscriptions: () => subs });
+    const m = createEngineMetrics({ connections: () => 2, drainMode: () => mode, subscriptions: () => subs, maxStreams: () => 4 });
     m.ingestBytes(100);
     m.ingestBytes(23);
     m.outputBytes(7);
     m.mediaRequest("playlist", 0.003);
     m.mediaRequest("other", 20);
     m.controlRequest(0.5);
+    m.admission("allowed", 0.003);
+    m.admission("allowed", 0.2);
+    m.admission("capacity");
+    m.tcpRejected();
+    m.eventsDropped(3);
+    m.eventDeliveryFailed();
+    m.connectionClosed("disconnected");
+    m.connectionClosed("disconnected");
+    m.httpResponse("media", 503);
+    m.httpResponse("control", 401);
+    m.httpResponse("control", 401);
     const p = parseProm(m.registry.render());
     expect([...p.families].map(([n, f]) => `${n}:${f.type}`)).toEqual([
       "engine_rtmp_connections:gauge",
       "engine_ingest_bytes_total:counter",
       "engine_output_bytes_total:counter",
       "engine_http_request_duration_seconds:histogram",
+      "engine_admissions_total:counter",
+      "engine_hook_duration_seconds:histogram",
+      "engine_rtmp_max_streams:gauge",
+      "engine_rtmp_tcp_rejected_total:counter",
+      "engine_events_dropped_total:counter",
+      "engine_event_delivery_failures_total:counter",
+      "engine_connections_closed_total:counter",
+      "engine_http_responses_total:counter",
       "engine_event_loop_active_seconds_total:counter",
       "engine_event_loop_idle_seconds_total:counter",
       "engine_process_cpu_seconds_total:counter",
@@ -92,6 +111,18 @@ describe("V2: exposition", () => {
       "engine_metadata_subscription_pending_age_seconds:gauge",
     ]);
     expect(p.get("engine_rtmp_connections")).toBe(2);
+    expect(p.get("engine_admissions_total", { result: "allowed" })).toBe(2);
+    expect(p.get("engine_admissions_total", { result: "capacity" })).toBe(1);
+    expect(p.get("engine_hook_duration_seconds_count")).toBe(2); // the pre-hook rejection has no duration
+    expect(p.select("engine_hook_duration_seconds_bucket").map((s) => s.labels.le)).toEqual([...DURATION_BUCKETS.map(String), "+Inf"]);
+    expect(p.get("engine_rtmp_max_streams")).toBe(4);
+    expect(p.get("engine_rtmp_tcp_rejected_total")).toBe(1);
+    expect(p.get("engine_events_dropped_total")).toBe(3);
+    expect(p.get("engine_event_delivery_failures_total")).toBe(1);
+    expect(p.get("engine_connections_closed_total", { reason: "disconnected" })).toBe(2);
+    expect(p.get("engine_http_responses_total", { listener: "media", code: "503" })).toBe(1);
+    expect(p.get("engine_http_responses_total", { listener: "control", code: "401" })).toBe(2);
+    expect(parseProm(createEngineMetrics({ connections: () => 0, drainMode: () => null, subscriptions: () => [] }).registry.render()).select("engine_rtmp_max_streams")).toEqual([]);
     expect(p.get("engine_ingest_bytes_total")).toBe(123);
     expect(p.get("engine_output_bytes_total")).toBe(7);
     const d = "engine_http_request_duration_seconds";

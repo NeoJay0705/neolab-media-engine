@@ -44,17 +44,23 @@ describe("loadConfig", () => {
         stallTimeoutMs: 5000,
         maxConnectionDurationMs: 172800000,
         maxMessageBytes: 8388608,
+        maxConnections: 1000,
+        maxIngestBitrate: 20000000,
+        ingestBitrateWindowSec: 10,
+        proxyProtocol: false,
       },
-      hook: { url: "http://127.0.0.1:3000/hook", secret: "change-me", timeoutMs: 3000 },
+      hook: { url: "http://127.0.0.1:3000/hook", secret: "change-me", timeoutMs: 3000, maxConcurrent: 100 },
       http: { host: "0.0.0.0", port: 8080 },
       hls: { partTargetMs: 500, segmentTargetMs: 2000, maxSegmentDurationSec: 12, extraWindowSegments: 0, retentionMs: 60000 },
       control: { host: "0.0.0.0", port: 8090, secret: "change-me" },
-      metadata: { secret: "change-me", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000 },
+      metadata: { secret: "change-me", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 5000 },
       events: { url: "http://127.0.0.1:3000/events", timeoutMs: 3000, bufferSize: 10000 },
       advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
       shutdown: { flushTimeoutMs: 5000 },
       metrics: { enabled: true, host: "0.0.0.0", port: 9464 },
+      log: { level: "info" },
     });
+    expect("maxStreams" in c.rtmp).toBe(false);
     expect("rtmps" in c).toBe(false);
     expect("tls" in c.http).toBe(false);
     expect("maxDrainWaitMs" in c.shutdown).toBe(false);
@@ -149,7 +155,7 @@ describe("loadConfig", () => {
         shutdown: { maxDrainWaitMs: 60000, flushTimeoutMs: 100 },
       }),
     );
-    expect(c.rtmps).toEqual({ host: "0.0.0.0", port: 0, certPath: "/c.pem", keyPath: "/k.pem" });
+    expect(c.rtmps).toEqual({ host: "0.0.0.0", port: 0, proxyProtocol: false, certPath: "/c.pem", keyPath: "/k.pem" });
     expect(c.http.tls).toEqual({ certPath: "/c.pem", keyPath: "/k.pem" });
     expect(c.http.shieldSecret).toBe("x");
     expect(c.shutdown).toEqual({ maxDrainWaitMs: 60000, flushTimeoutMs: 100 });
@@ -181,7 +187,7 @@ describe("loadConfig", () => {
     expect(problems({ ...base(), metadata: {} })).toContain("metadata.secret");
     expect(problems({ ...base(), metadata: { secret: "" } })).toContain("metadata.secret");
     expect(problems({ ...base(), metadata: { secret: "m", extra: 1 } })).toContain("metadata.extra");
-    expect(loadConfig(write(base())).metadata).toEqual({ secret: "m", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000 });
+    expect(loadConfig(write(base())).metadata).toEqual({ secret: "m", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 5000 });
   });
 
   it("V8: metadata numeric bounds", () => {
@@ -257,5 +263,66 @@ describe("loadConfig", () => {
     const p = join(dir, "bad.json");
     writeFileSync(p, "{not json");
     expect(() => loadConfig(p)).toThrow(ConfigError);
+  });
+
+  describe("P5 keys", () => {
+    it("applies defaults for every new key", () => {
+      const c = loadConfig(write(base()));
+      expect(c.rtmp.maxConnections).toBe(1000);
+      expect("maxStreams" in c.rtmp).toBe(false);
+      expect(c.rtmp.maxIngestBitrate).toBe(20000000);
+      expect(c.rtmp.ingestBitrateWindowSec).toBe(10);
+      expect(c.rtmp.proxyProtocol).toBe(false);
+      expect(c.hook.maxConcurrent).toBe(100);
+      expect(c.metadata.heartbeatIntervalMs).toBe(5000);
+      expect(c.log).toEqual({ level: "info" });
+      expect(Object.isFrozen(c.log)).toBe(true);
+      expect("rtmps" in c).toBe(false);
+    });
+
+    it("accepts explicit valid values", () => {
+      const c = loadConfig(
+        write({
+          ...base(),
+          rtmp: { maxConnections: 5, maxStreams: 2, maxIngestBitrate: 0, ingestBitrateWindowSec: 60, proxyProtocol: true },
+          rtmps: { certPath: "/c", keyPath: "/k", proxyProtocol: true },
+          hook: { ...base().hook, maxConcurrent: 1 },
+          metadata: { secret: "m", heartbeatIntervalMs: 100 },
+          log: { level: "debug" },
+        }),
+      );
+      expect(c.rtmp).toMatchObject({ maxConnections: 5, maxStreams: 2, maxIngestBitrate: 0, ingestBitrateWindowSec: 60, proxyProtocol: true });
+      expect(c.rtmps?.proxyProtocol).toBe(true);
+      expect(c.hook.maxConcurrent).toBe(1);
+      expect(c.metadata.heartbeatIntervalMs).toBe(100);
+      expect(c.log.level).toBe("debug");
+      expect(loadConfig(write({ ...base(), metadata: { secret: "m", heartbeatIntervalMs: 60000 } })).metadata.heartbeatIntervalMs).toBe(60000);
+      for (const l of ["info", "warn", "error"]) expect(loadConfig(write({ ...base(), log: { level: l } })).log.level).toBe(l);
+    });
+
+    it("rejects out-of-range and wrong-type values", () => {
+      const rt = (o: object) => problems({ ...base(), rtmp: o });
+      for (const v of [0, -1, 1.5, "1", null]) {
+        expect(rt({ maxConnections: v })).toContain("rtmp.maxConnections");
+        expect(rt({ maxStreams: v })).toContain("rtmp.maxStreams");
+        expect(problems({ ...base(), hook: { ...base().hook, maxConcurrent: v } })).toContain("hook.maxConcurrent");
+      }
+      for (const v of [-1, 1.5, "1", null]) expect(rt({ maxIngestBitrate: v })).toContain("rtmp.maxIngestBitrate");
+      for (const v of [0, 61, 1.5, "10"]) expect(rt({ ingestBitrateWindowSec: v })).toContain("rtmp.ingestBitrateWindowSec");
+      for (const v of ["true", 1, null]) {
+        expect(rt({ proxyProtocol: v })).toContain("rtmp.proxyProtocol");
+        expect(problems({ ...base(), rtmps: { certPath: "/c", keyPath: "/k", proxyProtocol: v } })).toContain("rtmps.proxyProtocol");
+      }
+      for (const v of [99, 60001, 1.5, "5000"]) {
+        expect(problems({ ...base(), metadata: { secret: "m", heartbeatIntervalMs: v } })).toContain("metadata.heartbeatIntervalMs");
+      }
+      for (const v of ["trace", "INFO", "", 1, null]) expect(problems({ ...base(), log: { level: v } })).toContain("log.level");
+      expect(problems({ ...base(), log: { foo: 1 } })).toContain("log.foo: unknown key");
+      expect(problems({ ...base(), log: "info" })).toContain("log: must be an object");
+    });
+
+    it("rejects http.tls.proxyProtocol as an unknown key", () => {
+      expect(problems({ ...base(), http: { tls: { certPath: "/c", keyPath: "/k", proxyProtocol: true } } })).toContain("http.tls.proxyProtocol: unknown key");
+    });
   });
 });

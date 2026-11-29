@@ -409,6 +409,41 @@ describe("V5: slow consumers (real TCP)", () => {
   }, 30000);
 });
 
+describe("P5 V8: heartbeat around coalescing (real TCP)", () => {
+  it("no heartbeat is written while coalescing; once the reader catches up and the subscription is idle again, a heartbeat arrives within the interval", async () => {
+    const INTERVAL = 300;
+    fx = await startHubServer({ n: 20, t: 5, backlogThresholdBytes: THRESHOLD, heartbeatIntervalMs: INTERVAL, hls: { maxSegmentDurationSec: 4 } });
+    const f = fx;
+    const feeder = new Feeder(f.store.output(LIVE, "live-stream"));
+    const sub = await Subscriber.open(f.port, { streamIds: ["live-stream"] }, { mode: "paused" });
+    subs.push(sub);
+    await until(() => f.serverRes.length === 1 && sum(f).known === 1, 3000, "subscription known");
+    const sres: http.ServerResponse = f.serverRes[0]!;
+    await feedUntilCoalescing(f, feeder);
+    await plateau(f, feeder);
+
+    // idle for 3 intervals while coalescing (no feeding): nothing is written to the socket
+    const written = sres.socket!.bytesWritten;
+    await sleep(3 * INTERVAL + 100);
+    expect(sum(f).coalescing).toBe(true);
+    expect(sres.socket!.bytesWritten).toBe(written);
+
+    // the reader catches up; the subscription leaves coalescing and becomes idle
+    sub.resume();
+    await sub.waitFor(() => !sum(f).coalescing, 15000, "leave coalescing");
+    await sub.waitFor(() => sub.state.connections.get(LIVE)?.lastVer === f.store.snapshot(LIVE)!.ver, 15000, "converge");
+    expect(sub.error).toBeUndefined();
+    const before = sub.ofType("heartbeat").length;
+    const t0 = Date.now();
+    await sub.waitFor(() => sub.ofType("heartbeat").length > before, INTERVAL + 700, "heartbeat after coalescing");
+    const gap = Date.now() - t0;
+    expect(sub.batches.filter((b) => b.some((m) => m.type === "heartbeat")).every((b) => b.length === 1)).toBe(true);
+    expect(sub.error).toBeUndefined();
+    // eslint-disable-next-line no-console
+    console.log(`V8 heartbeat after coalescing: first heartbeat ${gap} ms after the reader converged (interval ${INTERVAL} ms)`);
+  }, 60000);
+});
+
 describe("V4: lag metrics of a slow reader (in-process)", () => {
   it("backlog above the threshold, coalescing 1, queued > 0, pending age > 0 and increasing; after the reader resumes everything returns to 0", async () => {
     fx = await startHubServer({ n: 20, t: 5, backlogThresholdBytes: THRESHOLD, hls: { maxSegmentDurationSec: 4 } });

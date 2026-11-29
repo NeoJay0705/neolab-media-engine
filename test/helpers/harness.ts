@@ -1,9 +1,13 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { parseConfig, type Config } from "../../src/config/index.js";
-import { createLogger } from "../../src/log/index.js";
-import { createRtmpServer, type CloseReason, type LifecycleObserver, type Snapshot, type IngestInfo, type MediaSink, type RtmpServer, type SinkControl, type SinkFactory } from "../../src/rtmp/server.js";
+import { createLogger, type LogLevel } from "../../src/log/index.js";
+import { loadTlsMaterial } from "../../src/tls/index.js";
+import { createRtmpServer, type AdmissionResult, type CloseReason, type LifecycleObserver, type Snapshot, type IngestInfo, type MediaSink, type RtmpServer, type SinkControl, type SinkFactory } from "../../src/rtmp/server.js";
 
 export const STREAM_KEY = "KEY-very-secret-8f3a";
 export const HOOK_SECRET = "HOOKSECRET-d41d8cd9";
@@ -41,9 +45,27 @@ export interface SinkBehavior {
   readyOnFirstVideo?: boolean;
 }
 
+let tlsDir: string | undefined;
+let tlsPaths: { certPath: string; keyPath: string } | undefined;
+
+/** A self-signed certificate for 127.0.0.1, generated once per test process. */
+export function testTlsFiles(): { certPath: string; keyPath: string } {
+  if (tlsPaths !== undefined) return tlsPaths;
+  tlsDir = mkdtempSync(join(tmpdir(), "engine-tls-"));
+  const dir = tlsDir;
+  process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+  const certPath = join(dir, "cert.pem");
+  const keyPath = join(dir, "key.pem");
+  const r = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", keyPath, "-out", certPath, "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`openssl failed: ${r.stderr}`);
+  return (tlsPaths = { certPath, keyPath });
+}
+
 export interface Engine {
   server: RtmpServer;
   port: number;
+  /** Set with `rtmps` in the options. */
+  tlsPort?: number;
   config: Config;
   lines: string[];
   logs(): LogLine[];
@@ -55,7 +77,16 @@ export interface Engine {
 export interface EngineOptions {
   hookUrl?: string;
   hookTimeoutMs?: number;
-  rtmp?: Record<string, number>;
+  rtmp?: Record<string, number | boolean>;
+  /** Enables the RTMPS listener (ephemeral port, generated certificate). */
+  rtmps?: { proxyProtocol?: boolean };
+  /** `hook.maxConcurrent`. */
+  hookMaxConcurrent?: number;
+  /** Logger level (default: debug). */
+  logLevel?: LogLevel;
+  onTcpRejected?: () => void;
+  onIngestBytes?: (n: number) => void;
+  onAdmission?: (result: AdmissionResult, seconds?: number) => void;
   sink?: SinkBehavior;
   sinkFactory?: SinkFactory;
   observer?: LifecycleObserver;
@@ -84,10 +115,11 @@ export async function startEngine(opts: EngineOptions = {}): Promise<Engine> {
     nodeId: "node-test",
     rtmp: { host: "127.0.0.1", port: 0, idleTimeoutMs: 20000, startupTimeoutMs: 20000, noMediaTimeoutMs: 20000, ...opts.rtmp },
     ...P2_REQUIRED,
-    hook: { url: opts.hookUrl ?? "http://127.0.0.1:1/hook", secret: HOOK_SECRET, timeoutMs: opts.hookTimeoutMs ?? 3000 },
+    hook: { url: opts.hookUrl ?? "http://127.0.0.1:1/hook", secret: HOOK_SECRET, timeoutMs: opts.hookTimeoutMs ?? 3000, ...(opts.hookMaxConcurrent === undefined ? {} : { maxConcurrent: opts.hookMaxConcurrent }) },
+    ...(opts.rtmps === undefined ? {} : { rtmps: { host: "127.0.0.1", port: 0, ...testTlsFiles(), ...opts.rtmps } }),
   });
   const lines: string[] = [];
-  const logger = createLogger((l) => lines.push(l));
+  const logger = createLogger((l) => lines.push(l), undefined, opts.logLevel);
   const sinks: RecordedSink[] = [];
   const sinkFactory: SinkFactory =
     opts.sinkFactory ??
@@ -104,12 +136,24 @@ export async function startEngine(opts: EngineOptions = {}): Promise<Engine> {
       };
       return sink;
     });
-  const server = createRtmpServer({ config, nodeId: "node-test", bootId: "boot-test", logger, sinkFactory, ...(opts.observer === undefined ? {} : { observer: opts.observer }) });
-  const { port } = await server.listen();
+  const server = createRtmpServer({
+    config,
+    nodeId: "node-test",
+    bootId: "boot-test",
+    logger,
+    sinkFactory,
+    ...(opts.observer === undefined ? {} : { observer: opts.observer }),
+    ...(opts.rtmps === undefined ? {} : { tls: loadTlsMaterial("rtmps", testTlsFiles()) }),
+    ...(opts.onIngestBytes === undefined ? {} : { onIngestBytes: opts.onIngestBytes }),
+    ...(opts.onTcpRejected === undefined ? {} : { onTcpRejected: opts.onTcpRejected }),
+    ...(opts.onAdmission === undefined ? {} : { onAdmission: opts.onAdmission }),
+  });
+  const { port, tlsPort } = await server.listen();
   const logs = (): LogLine[] => lines.map((l) => JSON.parse(l) as LogLine);
   return {
     server,
     port,
+    ...(tlsPort === undefined ? {} : { tlsPort }),
     config,
     lines,
     logs,

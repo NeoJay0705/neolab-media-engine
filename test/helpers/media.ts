@@ -39,7 +39,7 @@ export function readFlv(path: string): FlvTag[] {
 
 export function ffmpegFlv(
   out: string,
-  o: { size: string; fps: number; rate: number; seconds: number; gop: number },
+  o: { size: string; fps: number | string; rate: number; seconds: number; gop: number; channels?: number },
 ): void {
   const r = spawnSync(
     "ffmpeg",
@@ -49,7 +49,7 @@ export function ffmpegFlv(
       "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=${o.rate}`,
       "-t", String(o.seconds),
       "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", String(o.gop), "-sc_threshold", "0",
-      "-c:a", "aac", "-f", "flv", out,
+      "-c:a", "aac", ...(o.channels === undefined ? [] : ["-ac", String(o.channels)]), "-f", "flv", out,
     ],
     { encoding: "utf8" },
   );
@@ -61,7 +61,7 @@ export type Ev =
   | { e: "segmentStart"; msn: number; initVersion: number; discontinuity: boolean; programDateTime: number }
   | { e: "part"; msn: number; index: number; durationSec: number; independent: boolean; bytes: Buffer }
   | { e: "hint"; msn: number; index: number }
-  | { e: "segmentEnd"; msn: number; durationSec: number }
+  | { e: "segmentEnd"; msn: number; durationSec: number; frameRate: number }
   | { e: "end" }
   | { e: "ready" }
   | { e: "fail"; detail: string };

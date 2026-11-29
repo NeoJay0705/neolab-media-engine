@@ -30,7 +30,7 @@ export interface HttpServerOptions {
   /** Serve HTTPS (HTTP/1.1) with this material instead of cleartext HTTP (design §7). */
   tls?: TlsMaterial;
   /** Output bytes and request durations (P4 design §3); absent: not measured. */
-  metrics?: Pick<EngineMetrics, "outputBytes" | "mediaRequest">;
+  metrics?: Pick<EngineMetrics, "outputBytes" | "mediaRequest" | "httpResponse">;
 }
 
 export interface HttpServer {
@@ -179,6 +179,15 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       };
       res.once("finish", observe);
       res.once("close", observe);
+      // P5 design §6: counted once per response, when headers were sent (a request dropped while held is not a response).
+      let counted = false;
+      const count = (): void => {
+        if (counted || !res.headersSent) return;
+        counted = true;
+        metrics.httpResponse("media", res.statusCode);
+      };
+      res.once("finish", count);
+      res.once("close", count);
     }
     try {
       if (shieldOk !== undefined && !shieldOk(req.headers.authorization)) return sendError(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });

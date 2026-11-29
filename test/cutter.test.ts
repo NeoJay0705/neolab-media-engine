@@ -11,7 +11,7 @@ type CEv =
   | { e: "segmentStart"; msn: number; startDts: number }
   | { e: "part"; p: CutterPart }
   | { e: "hint"; msn: number; index: number }
-  | { e: "segmentEnd"; msn: number; durationTicks: number };
+  | { e: "segmentEnd"; msn: number; durationTicks: number; videoFrames: number; firstVideoDts: number; lastVideoDts: number };
 
 function setup() {
   const events: CEv[] = [];
@@ -232,5 +232,26 @@ describe("cutter", () => {
     for (let i = 1; i <= 59; i++) cutter.pushVideo(vs(Math.round((i * 1000) / 30), false));
     cutter.pushVideo(vs(1980, true)); // 20 ms early > 16.7 ms
     expect(events.filter((e) => e.e === "segmentStart")).toHaveLength(1);
+  });
+
+  it("segmentEnd reports videoFrames and the real DTS of the segment's first and last video sample (P5 D4)", () => {
+    const { cutter, events } = setup();
+    const all = frames(30, 4, 60); // keyframes at 0 and 2000 ms
+    cutter.begin(vs(all[0]!.tsMs, true), { discontinuity: false, audioRate: 48000 });
+    for (const f of all.slice(1)) cutter.pushVideo(vs(f.tsMs, f.key));
+    cutter.flush();
+    const ends = events.flatMap((e) => (e.e === "segmentEnd" ? [e] : []));
+    expect(ends).toHaveLength(2);
+    // segment 0: frames 0..59 (the keyframe of frame 60 closes it); segment 1 (flushed): frames 60..119
+    expect(ends[0]).toMatchObject({ msn: 0, videoFrames: 60, firstVideoDts: all[0]!.tsMs * 90, lastVideoDts: all[59]!.tsMs * 90 });
+    expect(ends[1]).toMatchObject({ msn: 1, videoFrames: 60, firstVideoDts: all[60]!.tsMs * 90, lastVideoDts: all[119]!.tsMs * 90 });
+  });
+
+  it("a flush right after the start reports the one frame (first == last DTS)", () => {
+    const { cutter, events } = setup();
+    cutter.begin(vs(1000, true), { discontinuity: false, audioRate: 48000 });
+    cutter.flush();
+    const end = events.flatMap((e) => (e.e === "segmentEnd" ? [e] : []))[0]!;
+    expect(end).toMatchObject({ videoFrames: 1, firstVideoDts: 1000 * 90, lastVideoDts: 1000 * 90 });
   });
 });

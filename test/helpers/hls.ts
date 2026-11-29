@@ -60,7 +60,7 @@ export class Producer {
   ) {}
 
   init(version: number): void {
-    this.out.init(version, Buffer.from(`INIT-${version}`), { codecs: "avc1.64001f,mp4a.40.2", width: 640 + version, height: 360 });
+    this.out.init(version, Buffer.from(`INIT-${version}`), { codecs: "avc1.64001f,mp4a.40.2", width: 640 + version, height: 360, channels: 2, sampleRate: 48000 });
   }
 
   /** The first segment is announced together with its first part, like the pipeline does. */
@@ -76,8 +76,8 @@ export class Producer {
     this.out.hint({ msn, index });
   }
 
-  segmentEnd(msn: number, durationSec: number): void {
-    this.out.segmentEnd({ msn, durationSec });
+  segmentEnd(msn: number, durationSec: number, frameRate = 0): void {
+    this.out.segmentEnd({ msn, durationSec, frameRate });
   }
 
   /**

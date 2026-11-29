@@ -39,7 +39,7 @@ describe("V2: hub + state.mjs converge to the engine's playlist", () => {
     expect(a.headers["transfer-encoding"]).toBe("chunked");
     await a.waitFor(() => a.snapshotEnded());
     expect(a.messages).toEqual([
-      { type: "hello", nodeId: "node-test", bootId: "boot-test" },
+      { type: "hello", protocolVersion: 1, nodeId: "node-test", bootId: "boot-test", heartbeatIntervalMs: 60000 },
       { type: "snapshot_end" },
     ]);
 
@@ -113,7 +113,7 @@ describe("V2: hub + state.mjs converge to the engine's playlist", () => {
       expect(s.messages.filter((m) => m.type === "hello" || m.type === "snapshot_end").every((m) => !("ver" in m))).toBe(true);
     }
     // the init of an unknown connection is dropped: a's first message for the connection is the stream, not init 0
-    expect(a.of(CID)[0]!["inits"]).toEqual([{ version: 0, uri: "init-0.mp4", codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360 }]);
+    expect(a.of(CID)[0]!["inits"]).toEqual([{ version: 0, uri: "init-0.mp4", codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360, channels: 2, sampleRate: 48000 }]);
 
     // close: exactly one closed per subscription
     out.end();
@@ -245,7 +245,7 @@ describe("V4: batching (fake timers)", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
     const logger = createLogger(() => undefined);
     const store = new HlsStore({ hls: { ...HLS, maxSegmentDurationSec: 1 }, logger });
-    const hub = new MetadataHub({ nodeId: "n", bootId: "b", metadata: { batchMaxMessages: opts.n ?? N, batchMaxWaitMs: opts.t ?? T, noProgressTimeoutMs: 30000 }, store, logger });
+    const hub = new MetadataHub({ nodeId: "n", bootId: "b", metadata: { batchMaxMessages: opts.n ?? N, batchMaxWaitMs: opts.t ?? T, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 60000 }, store, logger });
     store.setObserver(hub);
     return { store, hub };
   }
@@ -314,7 +314,7 @@ describe("V4: batching (fake timers)", () => {
     expect(res.lines().length).toBe(base + 2); // not yet: the same turn
     await Promise.resolve();
     expect(types(res.lines()).slice(base + 2)).toEqual([["part", "hint", "part", "hint"]]);
-    expect(vi.getTimerCount()).toBe(0); // the batch timer was cleared by the write
+    expect(vi.getTimerCount()).toBe(1); // the batch timer was cleared by the write; the heartbeat timer remains
     await hub.close(100);
   });
 
@@ -369,8 +369,8 @@ describe("V4: batching (fake timers)", () => {
     p.segmentStart(0);
     p.part(0, 0);
     const res = await subscribe(hub);
-    p.hint(0, 1); // queued, batch timer pending
-    expect(vi.getTimerCount()).toBe(1);
+    p.hint(0, 1); // queued, batch timer pending (+ the heartbeat timer)
+    expect(vi.getTimerCount()).toBe(2);
     const n = res.writes.length;
     res.destroy();
     await Promise.resolve();
@@ -426,7 +426,7 @@ describe("V4: request validation and closing", () => {
 
   it("backlogThresholdBytes below 64 KiB is rejected", () => {
     const store = new HlsStore({ hls: HLS });
-    const mk = (b: number) => new MetadataHub({ nodeId: "n", bootId: "b", metadata: { batchMaxMessages: 1, batchMaxWaitMs: 1, noProgressTimeoutMs: 1000 }, store, logger: createLogger(() => undefined), backlogThresholdBytes: b });
+    const mk = (b: number) => new MetadataHub({ nodeId: "n", bootId: "b", metadata: { batchMaxMessages: 1, batchMaxWaitMs: 1, noProgressTimeoutMs: 1000, heartbeatIntervalMs: 60000 }, store, logger: createLogger(() => undefined), backlogThresholdBytes: b });
     expect(() => mk(65535)).toThrow(RangeError);
     expect(() => mk(65536)).not.toThrow();
   });

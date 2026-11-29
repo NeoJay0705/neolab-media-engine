@@ -9,6 +9,14 @@ export interface RtmpConfig {
   readonly stallTimeoutMs: number;
   readonly maxConnectionDurationMs: number;
   readonly maxMessageBytes: number;
+  /** Open TCP sockets across both listeners. */
+  readonly maxConnections: number;
+  /** Absent means unlimited. */
+  readonly maxStreams?: number;
+  /** Bits per second; 0 disables the cap. */
+  readonly maxIngestBitrate: number;
+  readonly ingestBitrateWindowSec: number;
+  readonly proxyProtocol: boolean;
 }
 
 export interface TlsConfig {
@@ -19,6 +27,7 @@ export interface TlsConfig {
 export interface RtmpsConfig extends TlsConfig {
   readonly host: string;
   readonly port: number;
+  readonly proxyProtocol: boolean;
 }
 
 export interface ControlConfig {
@@ -34,6 +43,7 @@ export interface MetadataConfig {
   /** ... or this long after the first queued message (T). */
   readonly batchMaxWaitMs: number;
   readonly noProgressTimeoutMs: number;
+  readonly heartbeatIntervalMs: number;
 }
 
 export interface EventsConfig {
@@ -57,6 +67,7 @@ export interface HookConfig {
   readonly url: string;
   readonly secret: string;
   readonly timeoutMs: number;
+  readonly maxConcurrent: number;
 }
 
 export interface HttpConfig {
@@ -84,6 +95,12 @@ export interface MetricsConfig {
   readonly port: number;
 }
 
+export type LogLevelName = "debug" | "info" | "warn" | "error";
+
+export interface LogConfig {
+  readonly level: LogLevelName;
+}
+
 export interface Config {
   readonly nodeId: string;
   readonly rtmp: RtmpConfig;
@@ -98,6 +115,7 @@ export interface Config {
   readonly advertise: AdvertiseConfig;
   readonly shutdown: ShutdownConfig;
   readonly metrics: MetricsConfig;
+  readonly log: LogConfig;
 }
 
 export class ConfigError extends Error {
@@ -133,7 +151,7 @@ export function parseConfig(raw: unknown): Config {
   const problems: string[] = [];
   if (!isObj(raw)) throw new ConfigError(["config must be a JSON object"]);
 
-  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown", "metrics"];
+  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown", "metrics", "log"];
   for (const k of Object.keys(raw)) {
     if (!topKeys.includes(k)) problems.push(`${k}: unknown key`);
   }
@@ -198,6 +216,16 @@ export function parseConfig(raw: unknown): Config {
     return v;
   };
 
+  const bool = (o: Obj, sec: string, key: string): boolean => {
+    const v = o[key];
+    if (v === undefined) return false;
+    if (typeof v !== "boolean") {
+      problems.push(`${sec}.${key}: must be a boolean`);
+      return false;
+    }
+    return v;
+  };
+
   // nodeId
   let nodeId = "";
   if (raw.nodeId === undefined) problems.push("nodeId: required");
@@ -206,7 +234,7 @@ export function parseConfig(raw: unknown): Config {
   } else nodeId = raw.nodeId;
 
   // rtmp
-  const r = section("rtmp", ["host", "port", "idleTimeoutMs", "startupTimeoutMs", "noMediaTimeoutMs", "stallTimeoutMs", "maxConnectionDurationMs", "maxMessageBytes"]);
+  const r = section("rtmp", ["host", "port", "idleTimeoutMs", "startupTimeoutMs", "noMediaTimeoutMs", "stallTimeoutMs", "maxConnectionDurationMs", "maxMessageBytes", "maxConnections", "maxStreams", "maxIngestBitrate", "ingestBitrateWindowSec", "proxyProtocol"]);
   const rtmp: RtmpConfig = {
     host: str(r, "rtmp", "host", "0.0.0.0"),
     port: int(r, "rtmp", "port", 1935, 0, 65535),
@@ -216,6 +244,11 @@ export function parseConfig(raw: unknown): Config {
     stallTimeoutMs: int(r, "rtmp", "stallTimeoutMs", 5000, 1, MAX_TIMER_MS),
     maxConnectionDurationMs: int(r, "rtmp", "maxConnectionDurationMs", 172800000, 1, MAX_TIMER_MS),
     maxMessageBytes: int(r, "rtmp", "maxMessageBytes", 8388608, 1),
+    maxConnections: int(r, "rtmp", "maxConnections", 1000, 1),
+    ...(r.maxStreams === undefined ? {} : { maxStreams: int(r, "rtmp", "maxStreams", 1, 1) }),
+    maxIngestBitrate: int(r, "rtmp", "maxIngestBitrate", 20000000, 0),
+    ingestBitrateWindowSec: int(r, "rtmp", "ingestBitrateWindowSec", 10, 1, 60),
+    proxyProtocol: bool(r, "rtmp", "proxyProtocol"),
   };
 
   if (rtmp.stallTimeoutMs >= rtmp.noMediaTimeoutMs) {
@@ -225,13 +258,14 @@ export function parseConfig(raw: unknown): Config {
   }
 
   // rtmps
-  const tls = (parent: Obj, parentName: string, key: string, withListen: boolean): { host: string; port: number; certPath: string; keyPath: string } | undefined => {
+  const tls = (parent: Obj, parentName: string, key: string, withListen: boolean): { host: string; port: number; proxyProtocol: boolean; certPath: string; keyPath: string } | undefined => {
     const name = parentName === "" ? key : `${parentName}.${key}`;
-    const { o, present } = sub(parent, parentName, key, withListen ? ["host", "port", "certPath", "keyPath"] : ["certPath", "keyPath"]);
+    const { o, present } = sub(parent, parentName, key, withListen ? ["host", "port", "certPath", "keyPath", "proxyProtocol"] : ["certPath", "keyPath"]);
     if (!present) return undefined;
     return {
       host: withListen ? str(o, name, "host", "0.0.0.0") : "",
       port: withListen ? int(o, name, "port", 443, 0, 65535) : 0,
+      proxyProtocol: withListen ? bool(o, name, "proxyProtocol") : false,
       certPath: str(o, name, "certPath", undefined),
       keyPath: str(o, name, "keyPath", undefined),
     };
@@ -240,7 +274,7 @@ export function parseConfig(raw: unknown): Config {
   const rtmps: RtmpsConfig | undefined = rt === undefined ? undefined : Object.freeze(rt);
 
   // hook
-  const h = section("hook", ["url", "secret", "timeoutMs"]);
+  const h = section("hook", ["url", "secret", "timeoutMs", "maxConcurrent"]);
   const hookUrl = str(h, "hook", "url", undefined);
   if (hookUrl !== "") {
     let ok = false;
@@ -256,6 +290,7 @@ export function parseConfig(raw: unknown): Config {
     url: hookUrl,
     secret: str(h, "hook", "secret", undefined),
     timeoutMs: int(h, "hook", "timeoutMs", 3000, 1),
+    maxConcurrent: int(h, "hook", "maxConcurrent", 100, 1),
   };
 
   // http
@@ -303,12 +338,13 @@ export function parseConfig(raw: unknown): Config {
     port: int(c, "control", "port", 8090, 0, 65535),
     secret: raw.control === undefined ? "" : str(c, "control", "secret", undefined),
   };
-  const m = requiredSection("metadata", ["secret", "batchMaxMessages", "batchMaxWaitMs", "noProgressTimeoutMs"]);
+  const m = requiredSection("metadata", ["secret", "batchMaxMessages", "batchMaxWaitMs", "noProgressTimeoutMs", "heartbeatIntervalMs"]);
   const metadata: MetadataConfig = {
     secret: raw.metadata === undefined ? "" : str(m, "metadata", "secret", undefined),
     batchMaxMessages: int(m, "metadata", "batchMaxMessages", 100, 1, 10000),
     batchMaxWaitMs: int(m, "metadata", "batchMaxWaitMs", 1, 1, 60000),
     noProgressTimeoutMs: int(m, "metadata", "noProgressTimeoutMs", 30000, 1000, MAX_TIMER_MS),
+    heartbeatIntervalMs: int(m, "metadata", "heartbeatIntervalMs", 5000, 100, 60000),
   };
   const e = requiredSection("events", ["url", "timeoutMs", "bufferSize"]);
   const events: EventsConfig = {
@@ -337,6 +373,16 @@ export function parseConfig(raw: unknown): Config {
     port: int(mt, "metrics", "port", 9464, 0, 65535),
   };
 
+  // log (P5 design D8)
+  const lg = section("log", ["level"]);
+  const LEVELS: readonly LogLevelName[] = ["debug", "info", "warn", "error"];
+  let level: LogLevelName = "info";
+  if (lg.level !== undefined) {
+    if (typeof lg.level === "string" && (LEVELS as readonly string[]).includes(lg.level)) level = lg.level as LogLevelName;
+    else problems.push(`log.level: must be one of ${LEVELS.join(", ")}`);
+  }
+  const log: LogConfig = { level };
+
   if (problems.length > 0) throw new ConfigError(problems);
 
   return Object.freeze({
@@ -352,5 +398,6 @@ export function parseConfig(raw: unknown): Config {
     advertise: Object.freeze(advertise),
     shutdown: Object.freeze(shutdown),
     metrics: Object.freeze(metrics),
+    log: Object.freeze(log),
   });
 }

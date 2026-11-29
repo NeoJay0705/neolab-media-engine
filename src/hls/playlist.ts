@@ -6,6 +6,7 @@ import type { PlaylistView, SegmentRec } from "./store.js";
  * EXT-X-VERSION 6 (§8): EXT-X-MAP in a playlist without EXT-X-I-FRAMES-ONLY requires >= 6; floating-point EXTINF needs
  *   >= 3. §8 names no higher version for EXT-X-PART / PART-INF / SERVER-CONTROL / PRELOAD-HINT, and §6.2.1 says the
  *   version SHOULD NOT exceed what the tags need, so 6.
+ * EXT-X-INDEPENDENT-SEGMENTS: every segment is decodable on its own (the cutter only cuts at keyframes).
  * EXT-X-PART-INF is required with parts (§4.4.3.7); PART-HOLD-BACK is required then, MUST be >= 2 x and SHOULD be
  *   >= 3 x PART-TARGET (§4.4.3.8): 3 x is used.
  * EXTINF rounded to an integer MUST be <= TARGETDURATION (§4.4.3.1, §6.2.1); the pipeline guarantees it by closing the
@@ -36,6 +37,7 @@ export function renderPlaylist(v: PlaylistView): string {
   const out: string[] = [
     "#EXTM3U",
     `#EXT-X-VERSION:${EXT_X_VERSION}`,
+    "#EXT-X-INDEPENDENT-SEGMENTS",
     `#EXT-X-TARGETDURATION:${v.targetDuration}`,
     `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=${num(3 * v.partTargetSec)}`,
     `#EXT-X-PART-INF:PART-TARGET=${num(v.partTargetSec)}`,

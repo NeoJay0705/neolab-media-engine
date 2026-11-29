@@ -35,6 +35,8 @@ export interface HubFixtureOptions {
   n?: number;
   t?: number;
   noProgressTimeoutMs?: number;
+  /** Default 60000: no heartbeat unless a test asks for it. */
+  heartbeatIntervalMs?: number;
   backlogThresholdBytes?: number;
 }
 
@@ -46,7 +48,7 @@ export async function startHubServer(o: HubFixtureOptions = {}): Promise<HubFixt
   const hub = new MetadataHub({
     nodeId: "node-test",
     bootId: "boot-test",
-    metadata: { batchMaxMessages: o.n ?? 100, batchMaxWaitMs: o.t ?? 5, noProgressTimeoutMs: o.noProgressTimeoutMs ?? 30000 },
+    metadata: { batchMaxMessages: o.n ?? 100, batchMaxWaitMs: o.t ?? 5, noProgressTimeoutMs: o.noProgressTimeoutMs ?? 30000, heartbeatIntervalMs: o.heartbeatIntervalMs ?? 60000 },
     store,
     logger,
     ...(o.backlogThresholdBytes !== undefined ? { backlogThresholdBytes: o.backlogThresholdBytes } : {}),

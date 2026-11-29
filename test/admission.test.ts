@@ -162,7 +162,7 @@ describe("callHook", () => {
     });
     cleanups.push(() => redirector.close());
     const r = await callHook(
-      { url: redirector.url, secret: "s", timeoutMs: 2000 },
+      { url: redirector.url, secret: "s", timeoutMs: 2000, maxConcurrent: 100 },
       { connectionId: "c", nodeId: "n", bootId: "b", app: "live", streamKey: "k", remoteAddress: "127.0.0.1" },
     );
     expect(r).toEqual({ allowed: false, detail: "hook_status" });
@@ -172,7 +172,7 @@ describe("callHook", () => {
   it("accepts transcode: []", async () => {
     const s = await startStubHook((_q, res) => json(res, 200, '{"allow":true,"streamId":"x","transcode":[]}'));
     cleanups.push(() => s.close());
-    const r = await callHook({ url: s.url, secret: "s", timeoutMs: 2000 }, { connectionId: "c", nodeId: "n", bootId: "b", app: "live", streamKey: "k", remoteAddress: "r" });
+    const r = await callHook({ url: s.url, secret: "s", timeoutMs: 2000, maxConcurrent: 100 }, { connectionId: "c", nodeId: "n", bootId: "b", app: "live", streamKey: "k", remoteAddress: "r" });
     expect(r).toEqual({ allowed: true, streamId: "x" });
   });
 });

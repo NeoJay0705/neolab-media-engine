@@ -22,7 +22,7 @@ const WATCHDOG_INTERVAL_MS = 1000;
 export interface MetadataHubOptions {
   nodeId: string;
   bootId: string;
-  metadata: Pick<MetadataConfig, "batchMaxMessages" | "batchMaxWaitMs" | "noProgressTimeoutMs">;
+  metadata: Pick<MetadataConfig, "batchMaxMessages" | "batchMaxWaitMs" | "noProgressTimeoutMs" | "heartbeatIntervalMs">;
   store: Pick<HlsStore, "snapshot" | "visibleConnectionIds">;
   logger: Logger;
   /** Override of the backlog threshold, for tests (>= 65536). */
@@ -40,6 +40,9 @@ export interface SubscriptionStats {
   writableLength: number;
   writableNeedDrain: boolean;
 }
+
+/** Design P5 §4.3: its own line, no `ver`, never batched. */
+const HEARTBEAT: Message = { type: "heartbeat" };
 
 class BodyTooLarge extends Error {}
 
@@ -89,6 +92,7 @@ interface HubCtx {
   n: number;
   t: number;
   noProgressMs: number;
+  heartbeatMs: number;
   threshold: number;
   store: MetadataHubOptions["store"];
   logger: Logger;
@@ -109,6 +113,8 @@ class Subscription {
   /** `performance.now()` of the first dirty/pendingClosed insertion while coalescing; cleared when coalescing ends (metrics). */
   private dirtySince: number | undefined;
   private watchdog: NodeJS.Timeout | undefined;
+  /** Design P5 D7: one idle timer per subscription; refreshed by every line written. */
+  private heartbeatTimer: NodeJS.Timeout | undefined;
   private lastLength = 0;
   private lastProgressAt = 0;
   private drained = false;
@@ -188,6 +194,25 @@ class Subscription {
   private writeLine(msgs: Message[]): void {
     if (msgs.length === 0 || !this.writable()) return;
     this.res.write(JSON.stringify(msgs) + "\n");
+    this.armHeartbeat();
+  }
+
+  /** (Re)starts the heartbeat timer: the gap between two lines is at most the interval (design P5 D7). */
+  private armHeartbeat(): void {
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
+    if (this.dead || this.ending || this.coalescing) return;
+    this.heartbeatTimer = setTimeout(() => {
+      this.heartbeatTimer = undefined;
+      if (this.dead || this.ending || this.coalescing) return;
+      this.writeLine([HEARTBEAT]); // arms the next one
+      this.checkBacklog();
+    }, this.ctx.heartbeatMs);
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
   }
 
   private backlog(): boolean {
@@ -201,7 +226,7 @@ class Subscription {
 
   /** §4.2: hello, matching streams (+ closed), snapshot_end, written at once. */
   private sendSnapshot(): void {
-    const msgs: Message[] = [helloMessage(this.ctx.nodeId, this.ctx.bootId)];
+    const msgs: Message[] = [helloMessage(this.ctx.nodeId, this.ctx.bootId, this.ctx.heartbeatMs)];
     for (const id of this.ctx.store.visibleConnectionIds()) {
       const snap = this.ctx.store.snapshot(id);
       if (!snap || !matchesFilter(this.filter, snap.streamId)) continue;
@@ -291,6 +316,7 @@ class Subscription {
   private checkBacklog(): void {
     if (this.coalescing || !this.writable() || !this.backlog()) return;
     this.coalescing = true;
+    this.clearHeartbeat();
     this.lastLength = this.res.writableLength;
     this.lastProgressAt = Date.now();
     this.drained = false;
@@ -302,6 +328,7 @@ class Subscription {
     this.dirtySince = undefined;
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = undefined;
+    this.armHeartbeat();
   }
 
   /** §5.3: a decrease of writableLength (or a drain event) is progress. */
@@ -357,6 +384,7 @@ class Subscription {
     if (this.dead || this.ending) return;
     this.ending = true;
     this.reason = "shutdown";
+    this.clearHeartbeat();
     if (this.coalescing) {
       if (this.writable() && !this.backlog()) this.resume();
       return; // otherwise resume() runs on drain and ends the response
@@ -383,6 +411,7 @@ class Subscription {
     this.batchTimer = undefined;
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = undefined;
+    this.clearHeartbeat();
     this.queue = [];
     this.dirty.clear();
     this.pendingClosed.clear();
@@ -410,6 +439,7 @@ export class MetadataHub implements StoreObserver {
       n: opts.metadata.batchMaxMessages,
       t: opts.metadata.batchMaxWaitMs,
       noProgressMs: opts.metadata.noProgressTimeoutMs,
+      heartbeatMs: opts.metadata.heartbeatIntervalMs,
       threshold,
       store: opts.store,
       logger: opts.logger,

@@ -44,6 +44,18 @@ const UC_STREAM_BEGIN = 0;
 const UC_PING_REQUEST = 6;
 const UC_PING_RESPONSE = 7;
 
+/** Outcome of an admission as applied (P5 design §6, first row). */
+export type AdmissionResult = "allowed" | "denied" | "hook_error" | "hook_timeout" | "capacity" | "draining";
+
+const ADMISSION_RESULT: Readonly<Record<string, AdmissionResult>> = {
+  hook_denied: "denied",
+  transcode_unsupported: "denied",
+  hook_unreachable: "hook_error",
+  hook_status: "hook_error",
+  hook_invalid: "hook_error",
+  hook_timeout: "hook_timeout",
+};
+
 export interface ConnectionDeps {
   config: Config;
   nodeId: string;
@@ -53,8 +65,18 @@ export interface ConnectionDeps {
   /** Called once the underlying socket has actually closed. */
   onClosed: (conn: RtmpConnection) => void;
   observer: LifecycleObserver;
+  /** Source address: the PROXY header address or the TCP peer address. */
+  remoteAddress: string;
   /** True while new publishes must be rejected before any hook call. */
   isDraining: () => boolean;
+  /** True when the stream count is at the maximum (a publish must be rejected before the hook). */
+  isFull: () => boolean;
+  /** Takes one admission hook slot; false when `hook.maxConcurrent` calls are in flight. */
+  tryAcquireHook: () => boolean;
+  /** Gives the slot back; the connection calls it exactly once per successful acquire. */
+  releaseHook: () => void;
+  /** Called when an admission outcome is applied; `seconds` is the hook call duration (absent for pre-hook rejections). */
+  onAdmission?: (result: AdmissionResult, seconds?: number) => void;
   /** Adds the connection to the registry (it has a connectionId and is not closed). */
   register: (conn: RtmpConnection, connectionId: string) => void;
   /** Called with the length of every socket `data` event. */
@@ -67,6 +89,12 @@ export class RtmpConnection {
   private readonly cfg: Config;
   private readonly log: Logger;
   private readonly remoteAddress: string;
+  /** Bitrate cap state (design §3.4): one counter per second of the window, `bucketSec` = second of the last write. */
+  private buckets: number[] | undefined;
+  private bucketSec = 0;
+  private windowBytes = 0;
+  private hookHeld = false;
+  private logExtra: Record<string, unknown> = {};
   private readonly handshake = new ServerHandshake();
   private readonly parser: ChunkParser;
   private readonly writer = new ChunkWriter();
@@ -107,17 +135,13 @@ export class RtmpConnection {
   ) {
     this.cfg = deps.config;
     this.log = deps.logger;
-    this.remoteAddress = socket.remoteAddress ?? "";
+    this.remoteAddress = deps.remoteAddress;
     this.parser = new ChunkParser({
       maxMessageBytes: this.cfg.rtmp.maxMessageBytes,
       onMessage: (m) => this.onMessage(m),
     });
 
-    socket.setNoDelay(true);
-    socket.on("data", (d: Buffer) => {
-      deps.onIngestBytes?.(d.length);
-      this.onData(d);
-    });
+    socket.on("data", (d: Buffer) => this.ingest(d));
     socket.on("end", () => this.close("disconnected", "peer_closed"));
     socket.on("close", () => {
       this.close("disconnected", "socket_closed");
@@ -127,6 +151,45 @@ export class RtmpConnection {
     });
     socket.on("error", (e: NodeJS.ErrnoException) => this.close("disconnected", e.code ?? "socket_error"));
     this.idleTimer = setTimeout(() => this.close("timeout", "idle"), this.cfg.rtmp.idleTimeoutMs);
+  }
+
+  /** Bytes read from the socket (or delivered after a PROXY header): counted, rate-checked, then parsed. */
+  ingest(d: Buffer): void {
+    this.deps.onIngestBytes?.(d.length);
+    if (this.admitted && !this.closed && this.cfg.rtmp.maxIngestBitrate > 0 && this.overBitrate(d.length)) {
+      const w = this.cfg.rtmp.ingestBitrateWindowSec;
+      this.logExtra = { ingestBitrateBps: Math.round((this.windowBytes * 8) / w) };
+      this.close("limit_exceeded", "ingest_bitrate");
+      return;
+    }
+    this.onData(d);
+  }
+
+  /** Adds `n` bytes to the current 1 s bucket; true when the last W buckets exceed the cap (design D3). */
+  private overBitrate(n: number): boolean {
+    const w = this.cfg.rtmp.ingestBitrateWindowSec;
+    const sec = Math.floor(performance.now() / 1000);
+    let b = this.buckets;
+    if (b === undefined) {
+      b = this.buckets = new Array<number>(w).fill(0);
+      this.bucketSec = sec;
+    } else if (sec > this.bucketSec) {
+      const gap = sec - this.bucketSec;
+      if (gap >= w) {
+        b.fill(0);
+        this.windowBytes = 0;
+      } else {
+        for (let i = 1; i <= gap; i++) {
+          const idx = (this.bucketSec + i) % w;
+          this.windowBytes -= b[idx]!;
+          b[idx] = 0;
+        }
+      }
+      this.bucketSec = sec;
+    }
+    b[sec % w]! += n;
+    this.windowBytes += n;
+    return this.windowBytes * 8 > this.cfg.rtmp.maxIngestBitrate * w;
   }
 
   /** Server shutdown: closes the connection and force-destroys the socket, also if it is still flushing. */
@@ -367,34 +430,64 @@ export class RtmpConnection {
     const app = this.app ?? "";
     if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
-    if (this.deps.isDraining()) {
-      // Answered before any hook call; never enters the registry (design §6.1).
+    // Pre-hook checks (P5 design D2): draining, then maximum streams, then hook concurrency.
+    // Answered before any hook call; a rejected publish never enters the registry (P1 design §6.1).
+    const preHook: [AdmissionResult, string] | undefined = this.deps.isDraining()
+      ? ["draining", "draining"]
+      : this.deps.isFull()
+        ? ["capacity", "max_streams"]
+        : !this.deps.tryAcquireHook()
+          ? ["capacity", "hook_busy"]
+          : undefined;
+    if (preHook !== undefined) {
+      this.emitAdmission(preHook[0]);
       this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
         level: "error",
         code: "NetStream.Publish.BadName",
         description: "Publish rejected.",
       });
-      this.close("rejected", "draining", true);
+      this.close("rejected", preHook[1], true);
       return;
     }
+    this.hookHeld = true;
     this.registered = true;
     this.deps.register(this, connectionId);
     this.maxDurationTimer = setTimeout(() => this.close("max_duration"), this.cfg.rtmp.maxConnectionDurationMs);
     // Stop all input: nothing already buffered may be processed before the hook settles.
     this.parser.pause();
     this.socket.pause();
+    const hookStart = performance.now();
     void callHook(
       this.cfg.hook,
       { connectionId, nodeId: this.deps.nodeId, bootId: this.deps.bootId, app, streamKey, remoteAddress: this.remoteAddress },
       this.hookAbort.signal,
-    ).then(
-      (r) => this.onAdmission(r, connectionId, app),
-      () => this.onAdmission({ allowed: false, detail: "hook_unreachable" }, connectionId, app),
-    );
+    )
+      .catch((): HookResult => ({ allowed: false, detail: "hook_unreachable" }))
+      .then((r) => {
+        this.releaseHook();
+        this.onAdmission(r, connectionId, app, (performance.now() - hookStart) / 1000);
+      });
   }
 
-  private onAdmission(result: HookResult, connectionId: string, app: string): void {
+  /** Releases the hook slot, once: on settle or when the connection closes (abort), whichever comes first. */
+  private releaseHook(): void {
+    if (!this.hookHeld) return;
+    this.hookHeld = false;
+    this.deps.releaseHook();
+  }
+
+  private emitAdmission(result: AdmissionResult, seconds?: number): void {
+    try {
+      if (seconds === undefined) this.deps.onAdmission?.(result);
+      else this.deps.onAdmission?.(result, seconds);
+    } catch (e) {
+      this.log.error("admission callback failed", { connectionId: this.connectionId, error: errMessage(e) });
+    }
+  }
+
+  private onAdmission(result: HookResult, connectionId: string, app: string, seconds: number): void {
     if (this.closed) return;
+    this.emitAdmission(result.allowed ? "allowed" : (ADMISSION_RESULT[result.detail] ?? "hook_error"), seconds);
     try {
       if (!result.allowed) {
         this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
@@ -491,6 +584,7 @@ export class RtmpConnection {
       this.deps.unregister(this.connectionId);
     }
     this.hookAbort.abort();
+    this.releaseHook();
     this.parser.pause();
 
     if (flush && this.socket.writable) {
@@ -503,12 +597,20 @@ export class RtmpConnection {
     }
 
     this.callSinkClose(reason);
-    this.log.log(reason === "protocol_error" ? "warn" : "info", "connection closed", {
-      ...(this.connectionId === undefined ? {} : { connectionId: this.connectionId }),
-      ...(this.streamId === undefined ? {} : { streamId: this.streamId }),
-      reason,
-      ...(detail === undefined ? {} : { detail }),
-    });
+    // R10.7: with a connectionId at info (warn for protocol_error / limit_exceeded); before one exists, debug only.
+    if (this.connectionId === undefined) {
+      this.log.debug("connection closed", { reason, ...(detail === undefined ? {} : { detail }), remoteAddress: this.remoteAddress });
+    } else {
+      this.log.log(reason === "protocol_error" || reason === "limit_exceeded" ? "warn" : "info", "connection closed", {
+        connectionId: this.connectionId,
+        ...(this.streamId === undefined ? {} : { streamId: this.streamId }),
+        reason,
+        ...(detail === undefined ? {} : { detail }),
+        remoteAddress: this.remoteAddress,
+        durationMs: Date.now() - this.startedAt,
+        ...this.logExtra,
+      });
+    }
     this.notify((o, s) => o.closed(s, reason));
   }
 }

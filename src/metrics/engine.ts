@@ -1,5 +1,7 @@
 import { performance } from "node:perf_hooks";
 import type { DrainMode } from "../control/server.js";
+import type { AdmissionResult } from "../rtmp/connection.js";
+import type { CloseReason } from "../rtmp/sink.js";
 import { Registry, type Counter, type Histogram, type Sample } from "./registry.js";
 
 /** The engine's metric set (P4 design §3). Counters and the histogram are pushed on the hot path, everything else is read at scrape time. */
@@ -22,6 +24,8 @@ export interface EngineMetricSources {
   connections(): number;
   drainMode(): DrainMode;
   subscriptions(): Iterable<SubscriptionMetrics>;
+  /** `rtmp.maxStreams`; undefined (or absent) when unlimited: the gauge then has no sample. */
+  maxStreams?(): number | undefined;
 }
 
 export interface EngineMetrics {
@@ -34,6 +38,18 @@ export interface EngineMetrics {
   readonly mediaRequest: (kind: MediaKind, seconds: number) => void;
   /** Duration in seconds of one control-listener request (not the subscribe route). */
   readonly controlRequest: (seconds: number) => void;
+  /** An admission outcome was applied (P5 design §6); `seconds` is the hook call duration, absent for pre-hook rejections. */
+  readonly admission: (result: AdmissionResult, seconds?: number) => void;
+  /** A TCP connection was closed at accept because of `rtmp.maxConnections`. */
+  readonly tcpRejected: () => void;
+  /** `n` lifecycle events were dropped by the sender's buffer. */
+  readonly eventsDropped: (n: number) => void;
+  /** One failed event delivery attempt. */
+  readonly eventDeliveryFailed: () => void;
+  /** A connection that had a connectionId closed. */
+  readonly connectionClosed: (reason: CloseReason) => void;
+  /** A response with headers sent finished or closed (not for /health/live and /health/ready). */
+  readonly httpResponse: (listener: "media" | "control", code: number) => void;
 }
 
 const MEMORY_TYPES = { rss: "rss", heap_used: "heapUsed", heap_total: "heapTotal", external: "external", array_buffers: "arrayBuffers" } as const;
@@ -55,6 +71,22 @@ export function createEngineMetrics(src: EngineMetricSources): EngineMetrics {
     other: duration.labels({ listener: "media", kind: "other" }),
   } satisfies Record<MediaKind, { observe(v: number): void }>;
   const api = duration.labels({ listener: "control", kind: "api" });
+
+  const admissions = new Map<string, number>();
+  registry.collected("counter", "engine_admissions_total", "Admission outcomes by result.", () => [...admissions].map(([result, value]) => ({ labels: { result }, value })));
+  const hookDuration = registry.histogram("engine_hook_duration_seconds", "Admission hook call duration, for calls whose outcome was applied.", [], DURATION_BUCKETS).labels({});
+  registry.collected("gauge", "engine_rtmp_max_streams", "Configured rtmp.maxStreams (no sample when unlimited).", () => {
+    const max = src.maxStreams?.();
+    return max === undefined ? [] : one(max);
+  });
+  const tcpRejected: Counter = registry.counter("engine_rtmp_tcp_rejected_total", "TCP connections closed at accept because of rtmp.maxConnections.");
+  const eventsDropped: Counter = registry.counter("engine_events_dropped_total", "Lifecycle events dropped by the sender buffer.");
+  const deliveryFailures: Counter = registry.counter("engine_event_delivery_failures_total", "Failed lifecycle event delivery attempts.");
+  const closedByReason = new Map<string, number>();
+  registry.collected("counter", "engine_connections_closed_total", "Closed RTMP connections that had a connectionId, by close reason.", () => [...closedByReason].map(([reason, value]) => ({ labels: { reason }, value })));
+  const responses = new Map<string, { listener: string; code: string; value: number }>();
+  registry.collected("counter", "engine_http_responses_total", "HTTP responses by listener and status code (health endpoints excluded).", () => [...responses.values()].map((r) => ({ labels: { listener: r.listener, code: r.code }, value: r.value })));
+  const bump = (m: Map<string, number>, k: string): void => void m.set(k, (m.get(k) ?? 0) + 1);
 
   registry.collected("counter", "engine_event_loop_active_seconds_total", "Event loop active time.", () => one(performance.eventLoopUtilization().active / 1000));
   registry.collected("counter", "engine_event_loop_idle_seconds_total", "Event loop idle time.", () => one(performance.eventLoopUtilization().idle / 1000));
@@ -84,5 +116,19 @@ export function createEngineMetrics(src: EngineMetricSources): EngineMetrics {
     outputBytes: (n) => output.inc(n),
     mediaRequest: (kind, seconds) => media[kind].observe(seconds),
     controlRequest: (seconds) => api.observe(seconds),
+    admission: (result, seconds) => {
+      bump(admissions, result);
+      if (seconds !== undefined) hookDuration.observe(seconds);
+    },
+    tcpRejected: () => tcpRejected.inc(),
+    eventsDropped: (n) => eventsDropped.inc(n),
+    eventDeliveryFailed: () => deliveryFailures.inc(),
+    connectionClosed: (reason) => bump(closedByReason, reason),
+    httpResponse: (listener, code) => {
+      const k = `${listener} ${code}`;
+      const r = responses.get(k);
+      if (r === undefined) responses.set(k, { listener, code: String(code), value: 1 });
+      else r.value++;
+    },
   };
 }

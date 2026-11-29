@@ -44,6 +44,8 @@ describe("V3 playlist rendering", () => {
     expect(l).toContain("#EXT-X-MEDIA-SEQUENCE:0");
     expect(l).toContain("#EXT-X-DISCONTINUITY-SEQUENCE:0");
     expect(l.filter((x) => x.startsWith("#EXT-X-VERSION"))).toHaveLength(1);
+    expect(l[l.indexOf("#EXT-X-VERSION:6") + 1]).toBe("#EXT-X-INDEPENDENT-SEGMENTS"); // R5.1
+    expect(l.filter((x) => x === "#EXT-X-INDEPENDENT-SEGMENTS")).toHaveLength(1);
     // MAP and PROGRAM-DATE-TIME precede the first part of the first segment
     const iMap = l.indexOf('#EXT-X-MAP:URI="init-0.mp4"');
     const iPdt = l.indexOf("#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000Z");
@@ -58,7 +60,7 @@ describe("V3 playlist rendering", () => {
     expect(l).toContain('#EXT-X-PART:DURATION=0.50000,URI="part-0.0.m4s",INDEPENDENT=YES');
     expect(l).toContain('#EXT-X-PART:DURATION=0.50000,URI="part-0.1.m4s"');
     expect(l).toContain('#EXT-X-PART:DURATION=0.50000,URI="part-2.0.m4s",INDEPENDENT=YES');
-    expect(l.filter((x) => x.includes("INDEPENDENT")).length).toBe(3); // only the first part of each segment
+    expect(l.filter((x) => x.includes("INDEPENDENT=YES")).length).toBe(3); // only the first part of each segment
     expect(l).toContain("#EXTINF:2.00000,");
     expect(l).toContain("seg-0.m4s");
     expect(l).toContain("seg-1.m4s");

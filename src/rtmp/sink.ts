@@ -6,7 +6,8 @@ export type CloseReason =
   | "protocol_error"
   | "terminated"
   | "max_duration"
-  | "shutdown";
+  | "shutdown"
+  | "limit_exceeded";
 
 export interface IngestInfo {
   connectionId: string;

@@ -1,6 +1,6 @@
 # Media Engine Core — Operations Notes
 
-Living document for deployment. Design references: `media-engine-core_P2-lifecycle-control_design.md`, `media-engine-core_P3-metadata-stream_design.md`.
+Living document for deployment. Design references: `media-engine-core_P2-lifecycle-control_design.md`, `media-engine-core_P3-metadata-stream_design.md`, `media-engine-core_P5-ops-hardening_design.md`.
 
 ## 1. Listeners
 
@@ -14,7 +14,9 @@ Living document for deployment. Design references: `media-engine-core_P2-lifecyc
 
 Advertise the addresses the private services can reach in `advertise.mediaUrl` and `advertise.controlUrl`; they are sent in `node_up` (with `endpoints.metadata`, the subscribe URL on the control listener).
 
-Metrics keys: `metrics.enabled` (boolean), `metrics.host` (non-empty string), `metrics.port` (integer 0–65535); the section is optional. A bind failure exits with code 1, like the other listeners. Metric names and definitions: `media-engine-core_P4-observability-loadtest_design.md` §3.
+Metrics keys: `metrics.enabled` (boolean), `metrics.host` (non-empty string), `metrics.port` (integer 0–65535); the section is optional. A bind failure exits with code 1, like the other listeners. Metric names and definitions: `media-engine-core_P4-observability-loadtest_design.md` §3 and `media-engine-core_P5-ops-hardening_design.md` §6.
+
+PROXY protocol: `rtmp.proxyProtocol` / `rtmps.proxyProtocol` (default `false`). Enable it only when the L4 LB sends a PROXY v1 or v2 header on **every** connection to that listener; then a connection without a valid header is closed, and the header's client address is the source address sent to the admission hook and logged. LB health checks that send a v2 `LOCAL` header are accepted.
 
 ## 2. Secrets
 
@@ -29,7 +31,7 @@ Secrets live only in the config file; they are never logged. Use `config.example
 
 ## 3. Health and draining
 
-- Liveness: `GET /health/live`. Readiness: `GET /health/ready` (503 while draining). Point the L4 LB health check at readiness so a draining engine stops receiving new publishes.
+- Liveness: `GET /health/live`. Readiness: `GET /health/ready` — 503 `{"error":"draining"}` while draining, else 503 `{"error":"full"}` while the stream count is at `rtmp.maxStreams`, else 200. Point the L4 LB health check at readiness so a draining or full engine stops receiving new publishes.
 - API drain: `PUT /v1/node/draining {"draining": true|false}`. The process keeps running until the backend leaves draining.
 - Signal drain (SIGTERM or SIGINT): new publishes are rejected; the process exits when the connection count reaches 0, or when `shutdown.maxDrainWaitMs` expires (absent = unlimited), then sends pending metadata and ends every subscription for up to `shutdown.flushTimeoutMs`, closes the listeners, and flushes events for up to `shutdown.flushTimeoutMs`. Repeated signals are ignored; use SIGKILL to stop at once (events are lost).
 - **Orchestrator termination grace period ≥ `maxDrainWaitMs` + 2 × `flushTimeoutMs` + 1 s.** With an unlimited drain wait, the grace period decides when live streams are cut.
@@ -41,10 +43,37 @@ Secrets live only in the config file; they are never logged. Use `config.example
 
 ## 5. Metadata stream
 
-- `POST /v1/metadata/subscribe` with `{"streamIds": [...]}` or `{"shard": {"k": k, "n": n}}` (shard: `fnv1a32(streamId) mod n = k`). The response is NDJSON, one batch per line; it starts with `hello`, a snapshot and `snapshot_end`. One subscription per playlist-server instance and engine; re-subscribe to change the filter.
+- Protocol: `docs/metadata-protocol.md` (the contract for playlist servers). `POST /v1/metadata/subscribe` with `{"streamIds": [...]}` or `{"shard": {"k": k, "n": n}}`. One subscription per playlist-server instance and engine; re-subscribe to change the filter.
+- Heartbeat: `metadata.heartbeatIntervalMs` (default 5000) when nothing else was written; subscribers treat 3 intervals of silence as a dead subscription. Keep any LB or firewall idle timeout on this path above the interval.
 - Subscriptions stay available while draining. A subscriber that makes no progress while its backlog is over 1 MiB is disconnected after `metadata.noProgressTimeoutMs`; it re-subscribes and gets a new snapshot.
 - `metadata.batchMaxMessages` / `metadata.batchMaxWaitMs` (N/T) default to 100 / 1 ms, chosen from the P4 measurements (`docs/media-engine-core_P4-observability-loadtest_report.md`). A larger T lowers the batch rate a playlist server must handle at the cost of up to T ms of added metadata latency; the engine-side cost did not depend on T.
 
-## 6. TLS
+## 6. Limits
+
+| Key | Default | Effect when reached |
+|---|---|---|
+| `rtmp.maxConnections` | 1000 | Open RTMP + RTMPS TCP sockets (any state). A new socket is closed at once (no `connectionId`, no event); counted in `engine_rtmp_tcp_rejected_total` |
+| `rtmp.maxStreams` | absent = unlimited | Admitting or admitted connections. A new publish is rejected before the hook (`closed` reason `rejected`, detail `max_streams`); readiness reports `full`. Set it from a capacity measurement on the target hardware (`npm run loadtest`, `media-engine-core_P4-observability-loadtest_report.md`) |
+| `hook.maxConcurrent` | 100 | Admission hook calls in flight. A new publish is rejected before the hook (`rejected`, detail `hook_busy`) |
+| `rtmp.maxIngestBitrate` / `rtmp.ingestBitrateWindowSec` | 20000000 bit/s / 10 s | Average ingest bitrate of one connection over the window. The connection is closed with reason `limit_exceeded`. Raise it for 4K sources; `0` disables it |
+
+## 7. Alerts
+
+Every metric below maps to an action. No metric label carries a `connectionId` or `streamId`.
+
+| Metric | Alert | Action |
+|---|---|---|
+| `engine_admissions_total{result="hook_error"\|"hook_timeout"}`, `engine_hook_duration_seconds` | Hook failures, or hook latency rising | Check the backend admission hook |
+| `engine_rtmp_connections` / `engine_rtmp_max_streams`, `engine_admissions_total{result="capacity"}` | Near or at the stream limit | Scale out |
+| `engine_rtmp_tcp_rejected_total` | Any sustained increase | Look for a connection flood |
+| `engine_events_dropped_total`, `engine_event_delivery_failures_total` | Any drop, or sustained failures | Check the backend event endpoint; the backend reconciles with `GET /v1/connections` |
+| `engine_connections_closed_total{reason="protocol_error"\|"timeout"\|"limit_exceeded"}` | Spikes | Check encoders or the network |
+| `engine_http_responses_total{code=~"5.."}`, `{code="401"}` | Spikes (health endpoints are not counted) | 5xx: check load; 401: check the Shield / subscriber credentials |
+
+## 8. Logs
+
+JSON lines on stdout. `log.level` (default `info`; `debug`, `info`, `warn`, `error`) sets the minimum level. Every close of a connection that has a `connectionId` logs one `connection closed` line with `connectionId`, `streamId`, `reason`, `detail`, `remoteAddress` and `durationMs` (`warn` for `protocol_error` and `limit_exceeded`). Closes before a `connectionId` exists and per-command RTMP logs are at `debug`.
+
+## 9. TLS
 
 Certificates and keys are read once at start; an unreadable or invalid file stops the start (exit code 1). Replacing a certificate requires a restart (drain first).

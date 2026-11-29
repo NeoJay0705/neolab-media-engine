@@ -8,12 +8,17 @@
     "noMediaTimeoutMs": 10000,
     "maxMessageBytes": 8388608,
     "stallTimeoutMs": 5000,
-    "maxConnectionDurationMs": 172800000
+    "maxConnectionDurationMs": 172800000,
+    "maxConnections": 1000,
+    "maxIngestBitrate": 20000000,
+    "ingestBitrateWindowSec": 10,
+    "proxyProtocol": false
   },
   "hook": {
     "url": "http://127.0.0.1:3000/hook",
     "secret": "change-me",
-    "timeoutMs": 3000
+    "timeoutMs": 3000,
+    "maxConcurrent": 100
   },
   "http": {
     "host": "0.0.0.0",
@@ -35,7 +40,8 @@
     "secret": "change-me",
     "batchMaxMessages": 100,
     "batchMaxWaitMs": 1,
-    "noProgressTimeoutMs": 30000
+    "noProgressTimeoutMs": 30000,
+    "heartbeatIntervalMs": 5000
   },
   "events": {
     "url": "http://127.0.0.1:3000/events",
@@ -53,5 +59,8 @@
     "enabled": true,
     "host": "0.0.0.0",
     "port": 9464
+  },
+  "log": {
+    "level": "info"
   }
 }

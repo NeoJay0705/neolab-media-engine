@@ -32,7 +32,11 @@ export interface CutterOutput {
   part(p: CutterPart): void;
   /** Emitted after a non-final part: the (msn, index) of the part that will follow. */
   hint(next: { msn: number; index: number }): void;
-  segmentEnd(s: { msn: number; durationTicks: number }): void;
+  /**
+   * `videoFrames` video samples were emitted in the segment; `firstVideoDts` / `lastVideoDts` are the real DTS (ticks)
+   * of the first and last of them (both 0 when there were none).
+   */
+  segmentEnd(s: { msn: number; durationTicks: number; videoFrames: number; firstVideoDts: number; lastVideoDts: number }): void;
 }
 
 interface OpenPart {
@@ -45,7 +49,7 @@ interface OpenPart {
 
 /** Part / segment cutter (design §6.1). Decisions are taken when a video frame arrives. */
 export class Cutter {
-  private seg: { msn: number; startDts: number; durationTicks: number } | null = null;
+  private seg: { msn: number; startDts: number; durationTicks: number; videoFrames: number; firstVideoDts: number; lastVideoDts: number } | null = null;
   private part: OpenPart | null = null;
   private heldV: VideoSample | null = null;
   private heldA: AudioSample | null = null;
@@ -151,7 +155,7 @@ export class Cutter {
 
   private startSegment(f: VideoSample, discontinuity: boolean, carryAudio: AudioSample[]): void {
     const msn = this.nextMsn++;
-    this.seg = { msn, startDts: f.dts, durationTicks: 0 };
+    this.seg = { msn, startDts: f.dts, durationTicks: 0, videoFrames: 0, firstVideoDts: 0, lastVideoDts: 0 };
     this.out.segmentStart({ msn, startDts: f.dts, discontinuity });
     this.part = { index: 0, startDts: f.dts, independent: f.keyframe, video: [], audio: carryAudio };
     this.heldV = f;
@@ -161,7 +165,7 @@ export class Cutter {
     const seg = this.seg!;
     this.seg = null;
     this.part = null;
-    this.out.segmentEnd({ msn: seg.msn, durationTicks: seg.durationTicks });
+    this.out.segmentEnd({ msn: seg.msn, durationTicks: seg.durationTicks, videoFrames: seg.videoFrames, firstVideoDts: seg.firstVideoDts, lastVideoDts: seg.lastVideoDts });
   }
 
   /**
@@ -198,6 +202,11 @@ export class Cutter {
     }
     const durationTicks = part.video.reduce((n, s) => n + s.duration, 0);
     seg.durationTicks += durationTicks;
+    if (part.video.length > 0) {
+      if (seg.videoFrames === 0) seg.firstVideoDts = part.video[0]!.dts;
+      seg.videoFrames += part.video.length;
+      seg.lastVideoDts = part.video[part.video.length - 1]!.dts;
+    }
     if (durationTicks > this.cfg.partTargetTicks) {
       this.logger.warn("part_exceeds_target", {
         msn: seg.msn,

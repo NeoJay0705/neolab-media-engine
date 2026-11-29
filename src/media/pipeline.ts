@@ -1,7 +1,7 @@
 import type { Config } from "../config/index.js";
 import type { Logger } from "../log/index.js";
 import type { CloseReason, MediaSink, SinkControl } from "../rtmp/sink.js";
-import { type AacConfig } from "./aac.js";
+import { channelCount, type AacConfig } from "./aac.js";
 import { type AvcConfig } from "./avc.js";
 import { AAC_FRAME_SAMPLES, Cutter } from "./cutter.js";
 import { MediaError } from "./errors.js";
@@ -14,6 +14,10 @@ export interface InitInfo {
   codecs: string;
   width: number;
   height: number;
+  /** AAC channel count (from the AudioSpecificConfig). */
+  channels: number;
+  /** AAC sample rate in Hz. */
+  sampleRate: number;
 }
 
 /** "avc1.PPCCLL" (profile, compatibility, level from the avcC, two lowercase hex digits each) + "mp4a.40.<objectType>". */
@@ -28,7 +32,8 @@ export interface PipelineOutput {
   part(p: { msn: number; index: number; durationSec: number; independent: boolean; bytes: Buffer }): void;
   /** After each part except the final one. */
   hint(next: { msn: number; index: number }): void;
-  segmentEnd(s: { msn: number; durationSec: number }): void;
+  /** `frameRate`: measured frames per second of the segment's video (design P5 D4); 0 = unknown. */
+  segmentEnd(s: { msn: number; durationSec: number; frameRate: number }): void;
   /** Exactly once, after close(). */
   end(): void;
 }
@@ -50,6 +55,17 @@ interface PendingSegment {
   initInfo: InitInfo;
 }
 
+/**
+ * Design P5 D4: (n - 1) / (lastDts - firstDts) in frames per second, rounded to 3 decimals; 0 (unknown) when n < 2 or
+ * the span is below 1 s (ms-resolution timestamps make shorter spans too coarse).
+ */
+export function measuredFrameRate(s: { videoFrames: number; firstVideoDts: number; lastVideoDts: number }): number {
+  if (s.videoFrames < 2) return 0;
+  const spanSec = (s.lastVideoDts - s.firstVideoDts) / VIDEO_TIMESCALE;
+  if (!(spanSec >= 1)) return 0;
+  return Math.round(((s.videoFrames - 1) / spanSec) * 1000) / 1000;
+}
+
 /** FLV tags -> fMP4 init / parts / segments (design §5, §6.1, §6.4). */
 export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): MediaSink {
   const { logger, output } = deps;
@@ -64,7 +80,7 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Media
       segmentStart: (s) => onSegmentStart(s),
       part: (p) => onPart(p),
       hint: (h) => output.hint(h),
-      segmentEnd: (s) => output.segmentEnd({ msn: s.msn, durationSec: s.durationTicks / VIDEO_TIMESCALE }),
+      segmentEnd: (s) => output.segmentEnd({ msn: s.msn, durationSec: s.durationTicks / VIDEO_TIMESCALE, frameRate: measuredFrameRate(s) }),
     },
     logger,
   );
@@ -110,7 +126,7 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Media
       builtInit = {
         version: initVersion,
         bytes: buildInit(video!, audio!),
-        info: { codecs: codecString(video!, audio!), width: video!.width, height: video!.height },
+        info: { codecs: codecString(video!, audio!), width: video!.width, height: video!.height, channels: channelCount(audio!), sampleRate: audio!.sampleRate },
       };
     }
     const seg: PendingSegment = {

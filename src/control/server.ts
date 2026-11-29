@@ -50,11 +50,11 @@ export interface ControlServerOptions {
   nodeId: string;
   bootId: string;
   logger: Logger;
-  rtmp: Pick<RtmpServer, "list" | "get" | "terminate">;
+  rtmp: Pick<RtmpServer, "list" | "get" | "terminate" | "isFull">;
   drain: DrainState;
   metadata: Pick<MetadataHub, "handleSubscribe">;
   /** Request durations (P4 design §3); absent: not measured. */
-  metrics?: Pick<EngineMetrics, "controlRequest">;
+  metrics?: Pick<EngineMetrics, "controlRequest" | "httpResponse">;
 }
 
 export interface ControlServer {
@@ -181,7 +181,9 @@ export function createControlServer(opts: ControlServerOptions): ControlServer {
     if (pathname === "/health/live" || pathname === "/health/ready") {
       if (req.method !== "GET") return error(res, 405, "method_not_allowed", { Allow: "GET" });
       if (pathname === "/health/live") return send(res, 200, { status: "live" });
-      return drain.mode === null ? send(res, 200, { status: "ready" }) : error(res, 503, "draining");
+      // P5 design §5: draining wins over full.
+      if (drain.mode !== null) return error(res, 503, "draining");
+      return rtmp.isFull() ? error(res, 503, "full") : send(res, 200, { status: "ready" });
     }
     const subscribe = pathname === SUBSCRIBE_PATH;
     const authorized = subscribe ? authorizedMetadata : authorizedControl;
@@ -195,16 +197,30 @@ export function createControlServer(opts: ControlServerOptions): ControlServer {
   const server = http.createServer((req, res) => {
     const metrics = opts.metrics;
     // The metadata subscribe route is long-lived and excluded from the duration histogram.
-    if (metrics !== undefined && pathnameOf(req) !== SUBSCRIBE_PATH) {
-      const t0 = performance.now();
-      let done = false;
-      const observe = (): void => {
-        if (done) return;
-        done = true;
-        metrics.controlRequest((performance.now() - t0) / 1000);
-      };
-      res.once("finish", observe);
-      res.once("close", observe);
+    if (metrics !== undefined) {
+      const pathname = pathnameOf(req);
+      if (pathname !== SUBSCRIBE_PATH) {
+        const t0 = performance.now();
+        let done = false;
+        const observe = (): void => {
+          if (done) return;
+          done = true;
+          metrics.controlRequest((performance.now() - t0) / 1000);
+        };
+        res.once("finish", observe);
+        res.once("close", observe);
+      }
+      // P5 design §6: health endpoints are excluded; the subscribe route is counted when it ends.
+      if (pathname !== "/health/live" && pathname !== "/health/ready") {
+        let counted = false;
+        const count = (): void => {
+          if (counted || !res.headersSent) return;
+          counted = true;
+          metrics.httpResponse("control", res.statusCode);
+        };
+        res.once("finish", count);
+        res.once("close", count);
+      }
     }
     handle(req, res).catch((e: unknown) => {
       logger.error("control handler failed", { error: e instanceof Error ? e.message : String(e) });

@@ -42,6 +42,10 @@ export interface EventSenderOptions {
   maxBackoffMs?: number;
   /** Cap on the retry delay while flushing. Default 500. */
   flushBackoffMs?: number;
+  /** Called from emit() with the number of events dropped by a buffer overflow. */
+  onDropped?: (n: number) => void;
+  /** Called once per failed delivery attempt. */
+  onDeliveryFailed?: () => void;
 }
 
 const BATCH_MAX = 100;
@@ -52,7 +56,7 @@ const BATCH_MAX = 100;
  */
 export class EventSender {
   private readonly cfg: EventsConfig;
-  private readonly o: Required<EventSenderOptions>;
+  private readonly o: Required<Omit<EventSenderOptions, "onDropped" | "onDeliveryFailed">> & Pick<EventSenderOptions, "onDropped" | "onDeliveryFailed">;
   private seq = 0;
   /** Events waiting behind the in-flight batch (oldest first). */
   private buffer: LifecycleEvent[] = [];
@@ -144,10 +148,13 @@ export class EventSender {
       if (this.stopped) return;
       const ev = { nodeId: this.o.nodeId, bootId: this.o.bootId, seq: ++this.seq, ts: Date.now(), ...body } as LifecycleEvent;
       this.buffer.push(ev);
+      let dropped = 0;
       while (this.buffer.length > this.cfg.bufferSize) {
         this.buffer.shift();
         this.dropped++;
+        dropped++;
       }
+      if (dropped > 0) this.callback(() => this.o.onDropped?.(dropped));
       if (this.idle) this.wake?.(); // a backoff sleep is not cut short by new events
     } catch (e) {
       this.o.logger.error("events_emit_failed", { error: errName(e) });
@@ -177,6 +184,7 @@ export class EventSender {
         backoff = this.o.initialBackoffMs;
         continue;
       }
+      this.callback(() => this.o.onDeliveryFailed?.());
       const delay = this.flushing ? Math.min(backoff, this.o.flushBackoffMs) : backoff;
       this.o.logger.warn("events_delivery_failed", {
         reason: failure,
@@ -187,6 +195,15 @@ export class EventSender {
       backoff = Math.min(backoff * 2, this.o.maxBackoffMs);
       await this.sleep(delay);
       // flush() cut the sleep short: retry at once (a flush-time retry never waits longer than flushBackoffMs anyway)
+    }
+  }
+
+  /** Metric callbacks must never break the sender. */
+  private callback(f: () => void): void {
+    try {
+      f();
+    } catch (e) {
+      this.o.logger.error("events_callback_failed", { error: errName(e) });
     }
   }
 

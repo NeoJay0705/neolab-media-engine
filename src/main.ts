@@ -19,7 +19,7 @@ function configPathFromArgv(argv: readonly string[]): string | undefined {
 }
 
 async function run(config: Config): Promise<void> {
-  const logger = createLogger();
+  const logger = createLogger(undefined, undefined, config.log.level);
   const bootId = newBootId();
   logger.info("engine starting", { nodeId: config.nodeId, bootId });
 
@@ -27,18 +27,18 @@ async function run(config: Config): Promise<void> {
   const tls = loadAllTls(config);
   if (config.http.shieldSecret === undefined) logger.warn("http.shieldSecret is not set: the Shield credential check is disabled");
 
+  // P4 design §3, §4: absent when disabled, so the hot paths pay nothing.
+  const metrics = config.metrics.enabled
+    ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics(), maxStreams: () => rtmp.maxStreams() })
+    : undefined;
   // Design §4.1: node_up is queued first (seq 1); the sender starts only after every listener is bound.
-  const events = new EventSender(config.events, { nodeId: config.nodeId, bootId, secret: config.hook.secret, logger });
+  const events = new EventSender(config.events, { nodeId: config.nodeId, bootId, secret: config.hook.secret, logger, ...(metrics === undefined ? {} : { onDropped: metrics.eventsDropped, onDeliveryFailed: metrics.eventDeliveryFailed }) });
   events.nodeUp({ media: config.advertise.mediaUrl, control: config.advertise.controlUrl, metadata: new URL("/v1/metadata/subscribe", config.advertise.controlUrl).href });
 
   const store = new HlsStore({ hls: config.hls, logger });
   // P3 design §6: the hub observes the store before any listener starts.
   const metadata = new MetadataHub({ nodeId: config.nodeId, bootId, metadata: config.metadata, store, logger });
   store.setObserver(metadata);
-  // P4 design §3, §4: absent when disabled, so the hot paths pay nothing.
-  const metrics = config.metrics.enabled
-    ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics() })
-    : undefined;
   const http = createHttpServer({ config, logger, store, ...(metrics === undefined ? {} : { metrics }), ...(tls.http === undefined ? {} : { tls: tls.http }) });
   const drain = new DrainState((mode) => rtmp.setDraining(mode !== null));
   const rtmp = createRtmpServer({
@@ -46,15 +46,16 @@ async function run(config: Config): Promise<void> {
     nodeId: config.nodeId,
     bootId,
     logger,
-    ...(metrics === undefined ? {} : { onIngestBytes: metrics.ingestBytes }),
+    ...(metrics === undefined ? {} : { onIngestBytes: metrics.ingestBytes, onTcpRejected: metrics.tcpRejected, onAdmission: metrics.admission }),
     ...(tls.rtmps === undefined ? {} : { tls: tls.rtmps }),
-    sinkFactory: (info, ctl) => createMediaPipeline({ hls: config.hls, logger, output: store.output(info.connectionId, info.streamId) }, ctl),
+    sinkFactory: (info, ctl) => createMediaPipeline({ hls: config.hls, logger: logger.child({ connectionId: info.connectionId, streamId: info.streamId }), output: store.output(info.connectionId, info.streamId) }, ctl),
     observer: {
       ready: (s) => events.ready(s),
       stalled: (s) => events.stalled(s),
       recovered: (s) => events.recovered(s),
       closed: (s, reason) => {
         events.closed(s, reason);
+        metrics?.connectionClosed(reason);
         checkDrained();
       },
     },

@@ -52,7 +52,7 @@ function applyIncremental(conn, m) {
     case "init":
       return {
         ...conn,
-        inits: [...conn.inits.filter((i) => i.version !== m.version), { version: m.version, uri: m.uri, codecs: m.codecs, width: m.width, height: m.height }].sort(
+        inits: [...conn.inits.filter((i) => i.version !== m.version), { version: m.version, uri: m.uri, codecs: m.codecs, width: m.width, height: m.height, channels: m.channels, sampleRate: m.sampleRate }].sort(
           (a, b) => a.version - b.version,
         ),
       };
@@ -71,7 +71,7 @@ function applyIncremental(conn, m) {
     case "hint":
       return { ...conn, hint: { msn: m.msn, index: m.index, uri: m.uri } };
     case "segment_end": {
-      const done = mapSegment(conn, m.msn, (s) => ({ ...s, complete: true, durationSec: m.durationSec, bitrate: m.bitrate, uri: m.uri }));
+      const done = mapSegment(conn, m.msn, (s) => ({ ...s, complete: true, durationSec: m.durationSec, bitrate: m.bitrate, frameRate: m.frameRate, uri: m.uri }));
       return {
         ...conn,
         segments: done.filter((s) => s.msn >= m.mediaSequence), // eviction
@@ -84,6 +84,8 @@ function applyIncremental(conn, m) {
   }
 }
 
+const KNOWN_TYPES = new Set(["hello", "snapshot_end", "stream", "init", "segment_start", "part", "hint", "segment_end", "closed"]);
+
 /**
  * Reducer: returns the next state. Consumer rule (design §4.3): `stream` replaces the connection and sets lastVer;
  * another message with ver <= lastVer is already contained and ignored; ver = lastVer + 1 is applied; a larger ver
@@ -92,9 +94,12 @@ function applyIncremental(conn, m) {
  * a newer `stream` before it.
  */
 export function apply(state, m) {
+  // Compatibility rule (design P5 §4.3): `heartbeat` and any type this reducer does not know are ignored, before
+  // anything looks at a connection.
+  if (!KNOWN_TYPES.has(m.type)) return state;
   switch (m.type) {
     case "hello":
-      return { ...state, hello: { nodeId: m.nodeId, bootId: m.bootId } };
+      return { ...state, hello: { protocolVersion: m.protocolVersion, nodeId: m.nodeId, bootId: m.bootId, heartbeatIntervalMs: m.heartbeatIntervalMs } };
     case "snapshot_end":
       return { ...state, snapshotEnd: true };
     case "stream":
@@ -123,6 +128,7 @@ export function render(conn, uriPrefix = "") {
   const out = [
     "#EXTM3U",
     "#EXT-X-VERSION:6",
+    "#EXT-X-INDEPENDENT-SEGMENTS",
     `#EXT-X-TARGETDURATION:${conn.targetDuration}`,
     `#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=${num(3 * conn.partTarget)}`,
     `#EXT-X-PART-INF:PART-TARGET=${num(conn.partTarget)}`,

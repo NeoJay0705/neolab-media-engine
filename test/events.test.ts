@@ -368,6 +368,39 @@ describe("events: flush", () => {
   });
 });
 
+describe("events: metric callbacks (P5)", () => {
+  it("onDropped gets the count of events dropped by an overflow; onDeliveryFailed fires once per failed attempt; a throwing callback does not break the sender", async () => {
+    const r = await receiver();
+    let dropped = 0;
+    let failed = 0;
+    const { sender, lines } = makeSender(
+      r.url,
+      {
+        onDropped: (n) => {
+          dropped += n;
+          throw new Error("boom");
+        },
+        onDeliveryFailed: () => void failed++,
+      },
+      { bufferSize: 5 },
+    );
+    sender.start();
+    sender.ready(snap(1)); // in flight, receiver down
+    await until(() => failed >= 1);
+    for (let i = 2; i <= 20; i++) sender.ready(snap(i));
+    expect(dropped).toBe(14);
+    const failedBefore = failed;
+    expect(failedBefore).toBeGreaterThanOrEqual(1);
+    expect(warnings(lines, "events_delivery_failed").length).toBeGreaterThanOrEqual(failedBefore);
+    await r.listen();
+    await until(() => seqs(r).length >= 6);
+    const failedAfter = failed;
+    await sender.flush(1000);
+    expect(failed).toBe(failedAfter); // successful deliveries are not failures
+    expect(seqs(r)).toEqual([1, 16, 17, 18, 19, 20]);
+  });
+});
+
 describe("events: secrets", () => {
   it("never logs the secret, even through failures, drops and flush", async () => {
     const r = await receiver((_q, res, n) => res.writeHead(n < 3 ? 500 : 200).end());

@@ -61,17 +61,17 @@ describe("V8: store observer", () => {
     p.part(0, 0);
     p.hint(0, 1);
     p.part(0, 1);
-    p.segmentEnd(0, 1);
+    p.segmentEnd(0, 1, 29.97);
     expect(types(calls)).toEqual(["init", "segmentStart", "part", "hint", "part", "segmentEnd"]);
     expect(contiguous(calls)).toBe(true);
     expect(calls.every((c) => c.cid === CID && c.sid === SID)).toBe(true);
-    expect(calls[0]!.change).toEqual({ type: "init", version: 0, info: { codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360 } });
+    expect(calls[0]!.change).toEqual({ type: "init", version: 0, info: { codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360, channels: 2, sampleRate: 48000 } });
     expect(calls[1]!.change).toEqual({ type: "segmentStart", msn: 0, initVersion: 0, discontinuity: false, programDateTime: 5000 });
     expect(calls[2]!.change).toEqual({ type: "part", msn: 0, index: 0, durationSec: 0.5, independent: true, bytes: 8 });
     expect(calls[3]!.change).toEqual({ type: "hint", msn: 0, index: 1 });
     expect(calls[4]!.change).toMatchObject({ type: "part", index: 1, independent: false });
     // 2 parts x 8 bytes in 1 s
-    expect(calls[5]!.change).toEqual({ type: "segmentEnd", msn: 0, durationSec: 1, bitrate: 128, mediaSequence: 0, discontinuitySequence: 0 });
+    expect(calls[5]!.change).toEqual({ type: "segmentEnd", msn: 0, durationSec: 1, bitrate: 128, frameRate: 29.97, mediaSequence: 0, discontinuitySequence: 0 });
   });
 
   it("bitrate is 0 for a zero-duration segment; a part for an unknown segment is not a change", () => {
@@ -128,7 +128,7 @@ describe("V8: store observer", () => {
     p.out.end(); // idempotent
     const tail = calls.slice(before);
     expect(tail.map((c) => c.change)).toEqual([
-      { type: "segmentEnd", msn: 0, durationSec: 1.25, bitrate: Math.round((24 * 8) / 1.25), mediaSequence: 0, discontinuitySequence: 0 },
+      { type: "segmentEnd", msn: 0, durationSec: 1.25, bitrate: Math.round((24 * 8) / 1.25), frameRate: 0, mediaSequence: 0, discontinuitySequence: 0 },
       { type: "ended" },
     ]);
     expect(contiguous(calls)).toBe(true);
@@ -237,8 +237,8 @@ describe("V8: store.snapshot", () => {
     expect(snap.streamId).toBe(SID);
     expect(snap.ended).toBe(false);
     expect(snap.inits).toEqual([
-      { version: 0, info: { codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360 } },
-      { version: 1, info: { codecs: "avc1.64001f,mp4a.40.2", width: 641, height: 360 } },
+      { version: 0, info: { codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360, channels: 2, sampleRate: 48000 } },
+      { version: 1, info: { codecs: "avc1.64001f,mp4a.40.2", width: 641, height: 360, channels: 2, sampleRate: 48000 } },
     ]);
     const view = store.get(CID)!.view();
     expect(snap.view).toMatchObject({
@@ -251,11 +251,11 @@ describe("V8: store.snapshot", () => {
     expect(snap.view.segments.map((s) => s.msn)).toEqual(view.segments.map((s) => s.msn));
     expect(snap.view.segments).toEqual([
       {
-        msn: 0, initVersion: 0, discontinuity: false, programDateTime: Date.UTC(2026, 0, 1), complete: true, durationSec: 1, bitrate: 128,
+        msn: 0, initVersion: 0, discontinuity: false, programDateTime: Date.UTC(2026, 0, 1), complete: true, durationSec: 1, bitrate: 128, frameRate: 0,
         parts: [{ index: 0, durationSec: 0.5, independent: true, bytes: 8 }, { index: 1, durationSec: 0.5, independent: false, bytes: 8 }],
       },
       {
-        msn: 1, initVersion: 0, discontinuity: false, programDateTime: Date.UTC(2026, 0, 1, 0, 0, 2), complete: true, durationSec: 1, bitrate: 128,
+        msn: 1, initVersion: 0, discontinuity: false, programDateTime: Date.UTC(2026, 0, 1, 0, 0, 2), complete: true, durationSec: 1, bitrate: 128, frameRate: 0,
         parts: [{ index: 0, durationSec: 0.5, independent: true, bytes: 8 }, { index: 1, durationSec: 0.5, independent: false, bytes: 8 }],
       },
       {

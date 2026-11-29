@@ -1,6 +1,6 @@
 # Media Engine Core — Requirements
 
-Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
+Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). P5 requirements (marked "(P5)") were confirmed by the user after P4 and revised after a read-only review (round 1). Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
 Source: the user's private streaming-protocol survey and the requirement discussion. Survey proposals are not requirements unless listed here.
 
 ## 1. Goal and scope
@@ -17,7 +17,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 ```
 
 - There is no Edge mode. The CDN handles scale-out, and the Shield handles request coalescing in front of the engines.
-- License: MIT or Apache-2.0 (final choice made before the first public commit). Code must not be copied from projects whose license is incompatible (for example, AGPL OvenMediaEngine). Dependency licenses must be compatible.
+- License: Apache-2.0 (`LICENSE`). Code must not be copied from projects whose license is incompatible (for example, AGPL OvenMediaEngine). Dependency licenses must be compatible.
 
 ## 2. Roles and identities
 
@@ -38,6 +38,12 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - An admitted connection that does not become `ready` (R6.1) within the startup timeout is closed with reason `timeout`.
   - A connection that receives no media for the no-media timeout is closed with reason `timeout`. This covers half-open TCP connections.
 - R3.6 RTMP has no reconnect concept. An encoder reconnect is a new connection with a new `connectionId`. The stream key and source address are not reliable connection identities.
+- R3.7 (P5) Capacity limits, all configurable:
+  - Maximum open RTMP/RTMPS TCP connections, combined across both listeners, counted from TCP accept until socket close (PROXY header read, TLS handshake, pre-publish, admitting and admitted; default 1000). A new TCP connection over the limit is closed at once; no `connectionId` is assigned and no event is sent.
+  - Maximum streams: connections that have a `connectionId` and are not closed, that is, admitting or admitted (default unlimited). A publish over the limit is rejected **before** the admission hook, with `closed` reason `rejected`.
+  - Maximum concurrent admission hook calls (default 100). A publish that would exceed it is rejected before the hook, with `closed` reason `rejected`.
+- R3.8 (P5) Per-connection ingest bitrate cap: when the average ingest bitrate of a publishing connection over a configurable window (default 10 s) exceeds the cap (default 20 Mbps; 0 disables it), the connection closes with reason `limit_exceeded`.
+- R3.9 (P5) PROXY protocol v1 and v2 on the RTMP and RTMPS listeners, enabled per listener by configuration (default disabled). When enabled, the version is detected automatically, the header is read before the RTMP handshake (and before TLS on RTMPS), the address from the header is the connection's source address (R4.2, logs), and a connection without a valid header is closed with no `connectionId`. For a valid header that carries no client address (v1 `UNKNOWN`, v2 `LOCAL` or `AF_UNSPEC`), the socket peer address is used.
 
 ## 4. Admission
 
@@ -55,6 +61,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - Part duration and window size are configurable.
   - Without transcoding, segments must start on encoder keyframes. The segment duration is a target: a segment closes at the first keyframe after the target is reached.
   - `INDEPENDENT=YES` is set only on parts that start with a keyframe.
+  - (P5) Media playlists include `#EXT-X-INDEPENDENT-SEGMENTS`.
   - A configurable maximum segment duration defines `EXT-X-TARGETDURATION`. A keyframe interval that exceeds it closes the connection with reason `protocol_error`.
 - R5.2 Output paths are connection-scoped and never reused, so CDN or Shield caches never mix reconnects.
 - R5.3 Engine-emitted HTTP behavior:
@@ -77,7 +84,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 | `node_up` | The engine started; includes its endpoints (playback output, metadata, control API) |
 | `ready` | Playable: audio and video codec config are received, the first keyframe has arrived and the first part is produced |
 | `stalled` / `recovered` | After `ready`, no media for the configured stall time (shorter than the no-media timeout in R3.5) / media resumes |
-| `closed` | Includes a reason: `unpublished` (encoder sent unpublish/deleteStream), `disconnected` (TCP closed or reset without unpublish), `timeout`, `terminated` (control API), `rejected` (hook denial, hook failure or R4.6), `protocol_error`, `max_duration`, `shutdown` (drain wait expired) |
+| `closed` | Includes a reason: `unpublished` (encoder sent unpublish/deleteStream), `disconnected` (TCP closed or reset without unpublish), `timeout`, `terminated` (control API), `rejected` (hook denial, hook failure, R4.6, draining, or a R3.7 limit), `protocol_error`, `max_duration`, `shutdown` (drain wait expired), `limit_exceeded` (P5, R3.8) |
 
 - R6.2 Events are pushed with retries through a bounded buffer. When the buffer overflows, the oldest events are dropped. The backend detects gaps through the sequence number and reconciles by listing connections (R8.1). There is no event replay endpoint.
 - R6.3 The engine reports facts only. Business states such as LIVE, INTERRUPTED and grace are derived by the backend.
@@ -94,6 +101,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - the next-part preload hint
   - part target and target duration
   - codec string, resolution and bitrate
+  - (P5) video frame rate (as defined for the HLS `FRAME-RATE` attribute), audio channel count and audio sample rate; the frame-rate source is chosen in design after verifying what OBS and FFmpeg send
   - program date time
   - discontinuity markers
   - the oldest available sequence (sliding-window eviction)
@@ -104,6 +112,8 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - Connection-closed notifications are never lost through this coalescing.
   - The engine disconnects a subscription only if it makes no progress for a configured time.
 - R7.6 On (re)subscription, the engine first sends a snapshot of the current state of the subscribed streams, then incremental updates. A per-connection monotonic version makes the snapshot-to-incremental transition gap-free.
+- R7.7 (P5) Heartbeat: when a subscription has sent nothing for a configurable interval (default 5 s), the engine sends a heartbeat message. The first message carries the heartbeat interval. The protocol document (R7.8) states when a subscriber should treat a subscription as dead and re-subscribe.
+- R7.8 (P5) The engine owns the metadata protocol; upstream services follow it. A public protocol document in this repository specifies the metadata subscription protocol: request and authentication, framing, every message, ordering and versioning, heartbeat, and compatibility rules. The first message carries a protocol version (starting at 1). Subscribers must ignore unknown message types and unknown fields, so additions do not break them.
 
 ## 8. Control API (backend → engine)
 
@@ -112,10 +122,11 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 
 ## 9. Restart, draining and resource limits
 
-- R9.1 The engine never force-closes streams to save resources. The business maximum duration (for example, a 24 h default, with special identities negotiated separately) is enforced by the backend through the control API.
+- R9.1 Except for the per-connection safety caps (R3.8, R9.2), the engine never force-closes streams to save resources. The business maximum duration (for example, a 24 h default, with special identities negotiated separately) is enforced by the backend through the control API.
 - R9.2 Safety cap: the engine has a configurable maximum connection duration as a last line of defense when the backend is unreachable. The default is 48 h; when the cap is reached, the connection closes with reason `max_duration`.
 - R9.3 Draining: in this mode the engine rejects new publishes **before** calling the admission hook, while existing ingest and playback output continue.
   - Readiness and liveness are separate health endpoints. Readiness reports not-ready while draining, so the L4 LB stops assigning new publishes.
+  - (P5) Readiness also reports not-ready while the stream count is at the R3.7 maximum. The response tells the two causes apart (`draining`, `full`); `draining` takes precedence when both apply.
 - R9.4 The two ways to drain behave differently:
   - Control API draining keeps the process running until the backend leaves draining.
   - SIGTERM draining exits once the connection count reaches zero, or when the configurable maximum drain wait expires (unlimited by default). On expiry, remaining connections close with reason `shutdown`.
@@ -151,12 +162,68 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - A CPU profile of the engine is recorded at saturation.
   - The report states the machine, the stream specification, the limits (load tools on the same host, loopback network, consumers not measured) and how to rerun.
 
+- R10.6 (P5) Operational metrics. Every metric maps to an alert an operator can act on; no label carries a `connectionId` or `streamId`.
+
+  | Metric | Alert → action |
+  |---|---|
+  | Admission outcomes by result: allowed, denied, hook error, hook timeout, capacity (R3.7), draining; plus the hook call duration | Hook failures or latency rise → check the backend hook |
+  | Configured maximum streams (gauge, omitted when unlimited; compared with the existing connection count) | Near the limit → scale out |
+  | TCP connections rejected by the R3.7 connection limit | Rejections → look for a connection flood |
+  | Events dropped (buffer overflow) and failed event deliveries | Any drop or sustained failures → check the backend event endpoint |
+  | Closed connections that have a `connectionId` (matching R6.1 `closed`), by reason | Spikes of `protocol_error`, `timeout` or `limit_exceeded` → check encoders or the network |
+  | HTTP responses on the media and control listeners by listener and status code, excluding health endpoints (hold timeouts included) | 5xx or 401 spikes → check load or Shield credentials |
+
+- R10.7 (P5) Logs: the log level is configurable (default `info`). Per-RTMP-command logs are at `debug`. Every close of a connection that has a `connectionId` logs one line at `info` or above with `connectionId`, `streamId` (when known), reason, detail (when present, for example which limit was hit), source address and duration. Closes before a `connectionId` exists (idle, TCP connection limit, invalid PROXY header) log at most at `debug`. Every warning about a connection that has a `connectionId` carries it.
+
 ## 11. Deferred (not in MVP)
 
-- Transcoding / ABR. When implemented: the source rendition is passed through as the top rendition, lower renditions come from the hook response, and renditions higher than the source are never produced. The source resolution is unknown at hook time, so the ladder is filtered once the resolution is known.
-- E-RTMP, SRT, WHIP.
-- Recording and DVR.
-- Stall detection by media timestamps advancing slower than wall-clock time.
+- D1 Transcoding / ABR. When implemented: the source rendition is passed through as the top rendition, lower renditions come from the hook response, and renditions higher than the source are never produced. The source resolution is unknown at hook time, so the ladder is filtered once the resolution is known.
+- D2 E-RTMP.
+- D3 SRT, WHIP.
+- D4 Recording and DVR.
+- D5 Stall detection by media timestamps advancing slower than wall-clock time.
+
+### 11.1 Post-MVP candidates (each needs evaluation)
+
+Source: a read-only functional gap review after P4; the main agent checked each finding against `src/`. C1, C2 (as R3.8), C3, C4, C7, C8 and C10 were adopted for P5 (R3.7–R3.9, R5.1, R7.3, R7.7, R7.8, R9.3, R10.6, R10.7); per-source-address limits were not adopted. **The others are not requirements yet.** A candidate becomes a requirement only after its evaluation question is answered and the user confirms it.
+
+| ID | Candidate | Scenario | Current behavior (evidence) | Evaluate before adopting |
+|---|---|---|---|---|
+| C1 | Ingest capacity limits: maximum RTMP connections (before publish and admitted) and maximum concurrent admission hook calls. When full, new publishes are rejected before the hook and readiness reports not-ready | A connection or publish flood, or load above the measured capacity (about 100 streams per core, P4 report), overloads the whole process. A publish flood turns into hook calls to the backend | `src/rtmp/server.ts` sets no connection cap; hook calls in `src/rtmp/connection.ts` are unbounded | Limit values from the P4 capacity; whether per-source-address limits are needed (depends on C3); interaction with R9.3 readiness |
+| C2 | Per-connection ingest rate or memory cap | One publisher at a very high bitrate fills its in-memory window (about 72 s per stream). The process is OOM-killed and every stream on the node closes | Only `rtmp.maxMessageBytes` (8 MiB per message) exists | Form of the limit (bitrate over a window or bytes held per connection); close reason; default value versus the business maximum bitrate |
+| C3 | PROXY protocol (v1/v2) on the RTMP(S) listeners | An L4 LB that rewrites source addresses (SNAT) makes the R4.2 source address the LB address | `socket.remoteAddress` is used directly (`src/rtmp/connection.ts`) | Whether the deployed L4 LB preserves the client address; if not, which PROXY version it sends |
+| C4 | Metadata subscription heartbeat | A subscription with no active streams sends nothing after `snapshot_end`. An LB or firewall drops the idle TCP connection silently, the half-open connection is not detected, and the playlist server misses stream starts | `src/metadata/hub.ts` writes nothing while idle; its watchdog runs only while coalescing | Heartbeat message format (a protocol change for the playlist server) and interval; whether TCP keepalive alone is enough |
+| C5 | RTMP timestamp robustness | (a) A config or ignored tag sent mid-stream with timestamp 0 closes the stream with `timestamp_decreasing`, because the order check runs before tag parsing. (b) A 32-bit timestamp wraparound is treated as decreasing. (c) Small backward jitter closes the stream. OBS starts at 0, and the R9.2 cap prevents a wrap from OBS | `src/media/pipeline.ts` `onVideoTag` / `onAudioTag`; `src/rtmp/chunk.ts` wraps with `>>> 0` | Reproduce with real encoders and relays (hardware encoders, mobile apps, restreamers) before choosing between reordering the check, unwrapping, and re-anchoring with a discontinuity |
+| C6 | HE-AAC / HE-AAC v2 signalling | HE-AAC with explicit backward-compatible signalling is reported as `mp4a.40.2` with the core channel count. 960-sample frames would drift. OBS defaults to AAC-LC | `src/media/aac.ts` parses only the core AudioSpecificConfig; `src/media/cutter.ts` hardcodes 1024 samples per frame | Which target encoders send HE-AAC, and how players behave with the current codec string |
+| C7 | Operational metrics: hook outcome and latency, dropped events and delivery failures, closes by reason, HTTP status and hold timeouts, held request count | Operators cannot alert on hook outages, event loss or protocol-error spikes without parsing logs | `src/metrics/engine.ts` has none of these | Which alerts operators need; label cardinality |
+| C8 | Configurable log level and per-connection log fields | A 100-stream node logs every RTMP command at debug level; some pipeline warnings carry no `connectionId` | `src/log/index.ts` has no level filter | Default level; whether correlation IDs across hook, event and control calls are needed |
+| C9 | Hot reload of TLS certificates and shared secrets | Rotation needs a restart, and draining a node can take as long as its longest stream (24–48 h) | `media-engine-core_operations.md`: replacing a certificate requires a restart | Rotation frequency versus drain cost; reload trigger (signal, file watch or control API); a window where both old and new secrets are accepted |
+| C10 | `#EXT-X-INDEPENDENT-SEGMENTS` in the playlist, and frame rate (plus audio channels and sample rate) in metadata | Every segment starts on a keyframe (R5.1) but the playlist does not declare it. A multivariant playlist needs `FRAME-RATE`, which the metadata cannot supply | `src/hls/playlist.ts`; `src/metadata/messages.ts` | Whether the playlist server builds a multivariant playlist before ABR; source of the frame rate (SPS VUI, `onMetaData`, or measured) |
+| C11 | Closed captions (CEA-608/708): detect them in H.264 SEI and report them in metadata | The playlist server cannot declare `CLOSED-CAPTIONS`; captions sent as RTMP data messages are dropped | SEI is not parsed; `MSG_DATA_AMF0` is ignored in `src/rtmp/connection.ts` | Whether the business needs captions; which caption sources are used |
+| C12 | Timed metadata (ID3, `emsg`, `EXT-X-DATERANGE`) from RTMP data messages | Interactive events (polls, scores, song titles) synchronized with the media are dropped | `MSG_DATA_AMF0` is ignored; no `emsg` in `src/media/fmp4.ts` | Whether the business needs timed metadata; carriage in media (`emsg`) or only in metadata |
+| C13 | SCTE-35 ad markers and splice-point signalling | Server-side ad insertion cannot place ad breaks | No SCTE-35 parsing or splice-aligned cutting (`src/media/cutter.ts`) | Whether the business needs SSAI; the marker source from the encoder |
+| C14 | HTTP/2 between the Shield and the engine | Each held LL-HLS request holds one HTTP/1.1 connection, so many streams times many Shield nodes need many connections | `src/http/server.ts` is HTTP/1.1 only | Measure the Shield-to-engine connection count and cost at capacity; Shield support for HTTP/2 upstreams |
+
+### 11.2 Priority and grouping of the deferred items and candidates
+
+This covers the deferred items D1–D5 (§11) and the candidates C1–C14 (§11.1). Groups 1–3 were adopted for P5 (see §11.1, without per-source-address limits); the remaining items need evaluation before adoption. Items in one group share code paths or a decision, so they are evaluated and delivered together. The order is by impact: failures that affect every stream on a node come first, and business-dependent features come last. D1–D4 are large features; each is its own phase, decided by the business, and starts only after its prerequisite groups.
+
+| Order | Group | Items | Why together | Why this order |
+|---|---|---|---|---|
+| 1 | Overload protection | C1, C2, C3 (decision only unless the LB rewrites addresses) | Same ingest and admission path and config; per-source limits in C1 need the real address from C3 | One bad publisher or a flood can close every stream on a node |
+| 2 | Metadata protocol update | C4, C10 | Both change the metadata protocol, so the playlist server adopts one protocol version | Missed stream starts; best done before the playlist server is built against the protocol |
+| 3 | Observability | C7, C8 | Same metrics and log wiring; it also makes the group 1 rejections visible | Close-by-reason metrics give production evidence for group 4 |
+| 4 | Ingest timestamp and codec compatibility | C5, C6, D5 | All are input timestamp and codec handling in `src/media/` (`pipeline.ts`), evaluated with the same method (captures from real encoders) | Affects only non-OBS sources; needs evidence first |
+| 5 | Credential rotation | C9 | TLS and config reload | Depends on the rotation policy; draining is a working fallback |
+| 6 | Timed data in the stream | C11, C12, C13 | Share RTMP data-message and SEI parsing, `emsg` in fMP4, metadata extension and `EXT-X-DATERANGE` | New features; only if the business needs them |
+| 7 | Shield transport | C14 | — | Performance only; measure first |
+
+| Large feature | Prerequisite groups | Relation |
+|---|---|---|
+| D1 Transcoding / ABR | 1, 2 | Transcoding is CPU-heavy and changes the capacity model, so C1/C2 limits come first; a multivariant playlist needs the frame rate from C10 |
+| D2 E-RTMP | 4 | Extends the same codec signalling and input parsing as C5/C6 |
+| D3 SRT, WHIP | 1, 4 | New ingest listeners need the C1 limits and the real source address (C3), and the same timestamp handling as C5 |
+| D4 Recording and DVR | 1 | A long window cannot stay in memory; this shapes the C2 per-connection memory cap |
 
 ## 12. Out of engine scope (private services)
 
@@ -185,3 +252,4 @@ Each phase is designed, implemented, reviewed and accepted before the next phase
 | P2 lifecycle-control | R6, R8 (control API auth), R4.4, R4.5 (takeover), R9, R3.2, R5.5, R5.6 | A test backend (extending the R4.7 hook) receives events and calls the control API. Two engine instances verify cross-node takeover, event retries and gap reconciliation, and both draining modes |
 | P3 metadata-stream | R7, R8.2 (metadata auth), R9.6 (subscribable while draining), R3.4 / R4.5 / R5.4 in metadata | A minimal test playlist builder consumes only metadata and serves an LL-HLS playlist that hls.js plays. N/T use provisional defaults |
 | P4 observability-loadtest | R10 (including R10.4, R10.5); finalizes the N/T defaults | Load tools run reproducibly. A measurement report gives the N/T recommendation and per-hardware capacity |
+| P5 ops-hardening | R3.7–R3.9, R4.2 (PROXY source address), R5.1 (`INDEPENDENT-SEGMENTS`), R6.1 (`limit_exceeded`), R7.3 (frame rate, audio fields), R7.7, R7.8, R9.3 (`full`), R10.6, R10.7 | Automated tests show each limit rejecting or closing as specified, PROXY v1/v2 source addresses reaching the hook, heartbeats on an idle subscription, the new metadata fields and playlist tag with hls.js still playing, each new metric changing on its trigger, and the log level filter |
