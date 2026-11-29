@@ -34,7 +34,7 @@
   "metadata": {
     "secret": "change-me",
     "batchMaxMessages": 100,
-    "batchMaxWaitMs": 20,
+    "batchMaxWaitMs": 1,
     "noProgressTimeoutMs": 30000
   },
   "events": {
@@ -48,5 +48,10 @@
   },
   "shutdown": {
     "flushTimeoutMs": 5000
+  },
+  "metrics": {
+    "enabled": true,
+    "host": "0.0.0.0",
+    "port": 9464
   }
 }

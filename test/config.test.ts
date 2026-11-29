@@ -49,10 +49,11 @@ describe("loadConfig", () => {
       http: { host: "0.0.0.0", port: 8080 },
       hls: { partTargetMs: 500, segmentTargetMs: 2000, maxSegmentDurationSec: 12, extraWindowSegments: 0, retentionMs: 60000 },
       control: { host: "0.0.0.0", port: 8090, secret: "change-me" },
-      metadata: { secret: "change-me", batchMaxMessages: 100, batchMaxWaitMs: 20, noProgressTimeoutMs: 30000 },
+      metadata: { secret: "change-me", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000 },
       events: { url: "http://127.0.0.1:3000/events", timeoutMs: 3000, bufferSize: 10000 },
       advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
       shutdown: { flushTimeoutMs: 5000 },
+      metrics: { enabled: true, host: "0.0.0.0", port: 9464 },
     });
     expect("rtmps" in c).toBe(false);
     expect("tls" in c.http).toBe(false);
@@ -180,7 +181,7 @@ describe("loadConfig", () => {
     expect(problems({ ...base(), metadata: {} })).toContain("metadata.secret");
     expect(problems({ ...base(), metadata: { secret: "" } })).toContain("metadata.secret");
     expect(problems({ ...base(), metadata: { secret: "m", extra: 1 } })).toContain("metadata.extra");
-    expect(loadConfig(write(base())).metadata).toEqual({ secret: "m", batchMaxMessages: 100, batchMaxWaitMs: 20, noProgressTimeoutMs: 30000 });
+    expect(loadConfig(write(base())).metadata).toEqual({ secret: "m", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000 });
   });
 
   it("V8: metadata numeric bounds", () => {
@@ -199,6 +200,21 @@ describe("loadConfig", () => {
     ] as const) {
       expect(problems(m({ [k]: bad }))).toContain(`metadata.${k}`);
     }
+  });
+
+  it("V1: metrics section is optional with defaults; enabled, host and port are validated; unknown keys are rejected", () => {
+    const m = (o: unknown) => ({ ...base(), metrics: o });
+    const defaults = { enabled: true, host: "0.0.0.0", port: 9464 };
+    expect(loadConfig(write(base())).metrics).toEqual(defaults);
+    expect(loadConfig(write(m({}))).metrics).toEqual(defaults);
+    expect(Object.isFrozen(loadConfig(write(base())).metrics)).toBe(true);
+    expect(loadConfig(write(m({ enabled: false, host: "127.0.0.1", port: 0 }))).metrics).toEqual({ enabled: false, host: "127.0.0.1", port: 0 });
+    expect(loadConfig(write(m({ port: 65535 }))).metrics.port).toBe(65535);
+    for (const bad of [-1, 65536, 1.5, "9464", null]) expect(problems(m({ port: bad })), `port ${String(bad)}`).toContain("metrics.port");
+    for (const bad of ["", 1, null]) expect(problems(m({ host: bad })), `host ${String(bad)}`).toContain("metrics.host");
+    for (const bad of ["true", 0, null]) expect(problems(m({ enabled: bad })), `enabled ${String(bad)}`).toContain("metrics.enabled");
+    expect(problems(m({ extra: 1 }))).toContain("metrics.extra");
+    expect(problems(m([]))).toContain("metrics: must be an object");
   });
 
   it("rejects events.bufferSize 0", () => {

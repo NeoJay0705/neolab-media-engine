@@ -4,6 +4,8 @@ import type { AddressInfo } from "node:net";
 import type { Config } from "../config/index.js";
 import { closeHttpServer } from "../http/close.js";
 import type { Logger } from "../log/index.js";
+import type { EngineMetrics } from "../metrics/engine.js";
+import { performance } from "node:perf_hooks";
 import { MAX_SUBSCRIBE_BODY_BYTES, type MetadataHub } from "../metadata/index.js";
 import type { RtmpServer } from "../rtmp/server.js";
 
@@ -51,6 +53,8 @@ export interface ControlServerOptions {
   rtmp: Pick<RtmpServer, "list" | "get" | "terminate">;
   drain: DrainState;
   metadata: Pick<MetadataHub, "handleSubscribe">;
+  /** Request durations (P4 design §3); absent: not measured. */
+  metrics?: Pick<EngineMetrics, "controlRequest">;
 }
 
 export interface ControlServer {
@@ -99,6 +103,14 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 export const SUBSCRIBE_PATH = "/v1/metadata/subscribe";
 const ROUTE_ID = /^\/v1\/connections\/([^/]+)$/;
 const ROUTE_TERMINATE = /^\/v1\/connections\/([^/]+)\/terminate$/;
+
+function pathnameOf(req: http.IncomingMessage): string | null {
+  try {
+    return new URL(req.url ?? "", "http://engine.invalid").pathname;
+  } catch {
+    return null;
+  }
+}
 
 export function createControlServer(opts: ControlServerOptions): ControlServer {
   const { config, nodeId, bootId, logger, rtmp, drain, metadata } = opts;
@@ -165,12 +177,7 @@ export function createControlServer(opts: ControlServerOptions): ControlServer {
   };
 
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-    let pathname: string | null = null;
-    try {
-      pathname = new URL(req.url ?? "", "http://engine.invalid").pathname;
-    } catch {
-      pathname = null;
-    }
+    const pathname = pathnameOf(req);
     if (pathname === "/health/live" || pathname === "/health/ready") {
       if (req.method !== "GET") return error(res, 405, "method_not_allowed", { Allow: "GET" });
       if (pathname === "/health/live") return send(res, 200, { status: "live" });
@@ -186,6 +193,19 @@ export function createControlServer(opts: ControlServerOptions): ControlServer {
   };
 
   const server = http.createServer((req, res) => {
+    const metrics = opts.metrics;
+    // The metadata subscribe route is long-lived and excluded from the duration histogram.
+    if (metrics !== undefined && pathnameOf(req) !== SUBSCRIBE_PATH) {
+      const t0 = performance.now();
+      let done = false;
+      const observe = (): void => {
+        if (done) return;
+        done = true;
+        metrics.controlRequest((performance.now() - t0) / 1000);
+      };
+      res.once("finish", observe);
+      res.once("close", observe);
+    }
     handle(req, res).catch((e: unknown) => {
       logger.error("control handler failed", { error: e instanceof Error ? e.message : String(e) });
       if (!res.headersSent) error(res, 500, "internal_error");

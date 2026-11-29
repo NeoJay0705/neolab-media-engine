@@ -10,8 +10,11 @@ Living document for deployment. Design references: `media-engine-core_P2-lifecyc
 | RTMPS ingest (optional) | `rtmps` (absent = off) | 443 | Encoders, through the L4 LB | TLS + admission hook |
 | Media HTTP(S) | `http`, `http.tls` (absent = cleartext) | 8080 | The Shield only | Network restriction + `http.shieldSecret` bearer (absent = check off, warned at start; set it in production) |
 | Control | `control` | 8090 | Backend, playlist servers, L4 LB / orchestrator probes | Private network only; `/v1/metadata/subscribe` requires `metadata.secret` bearer; other `/v1/*` require `control.secret` bearer; `/health/*` has no credential |
+| Metrics | `metrics` (`enabled` default `true`; `host` default `0.0.0.0`; `port` default 9464, 0 = ephemeral) | 9464 | Prometheus scraper | **Internal network only, no authentication.** `GET /metrics` only (Prometheus text format 0.0.4); stays up while draining; `metrics.enabled: false` = no listener |
 
 Advertise the addresses the private services can reach in `advertise.mediaUrl` and `advertise.controlUrl`; they are sent in `node_up` (with `endpoints.metadata`, the subscribe URL on the control listener).
+
+Metrics keys: `metrics.enabled` (boolean), `metrics.host` (non-empty string), `metrics.port` (integer 0–65535); the section is optional. A bind failure exits with code 1, like the other listeners. Metric names and definitions: `media-engine-core_P4-observability-loadtest_design.md` §3.
 
 ## 2. Secrets
 
@@ -40,7 +43,7 @@ Secrets live only in the config file; they are never logged. Use `config.example
 
 - `POST /v1/metadata/subscribe` with `{"streamIds": [...]}` or `{"shard": {"k": k, "n": n}}` (shard: `fnv1a32(streamId) mod n = k`). The response is NDJSON, one batch per line; it starts with `hello`, a snapshot and `snapshot_end`. One subscription per playlist-server instance and engine; re-subscribe to change the filter.
 - Subscriptions stay available while draining. A subscriber that makes no progress while its backlog is over 1 MiB is disconnected after `metadata.noProgressTimeoutMs`; it re-subscribes and gets a new snapshot.
-- `metadata.batchMaxMessages` / `metadata.batchMaxWaitMs` (N/T) are provisional until the P4 measurements.
+- `metadata.batchMaxMessages` / `metadata.batchMaxWaitMs` (N/T) default to 100 / 1 ms, chosen from the P4 measurements (`docs/media-engine-core_P4-observability-loadtest_report.md`). A larger T lowers the batch rate a playlist server must handle at the cost of up to T ms of added metadata latency; the engine-side cost did not depend on T.
 
 ## 6. TLS
 

@@ -20,6 +20,8 @@ export interface RtmpServerOptions {
   observer?: LifecycleObserver;
   /** With `config.rtmps`: certificate and key of the RTMPS listener (design §8). */
   tls?: TlsMaterial;
+  /** Called with the length of every socket `data` event (P4 design §3); absent: not counted. */
+  onIngestBytes?: (n: number) => void;
 }
 
 export interface RtmpServer {
@@ -56,6 +58,7 @@ export function createRtmpServer(opts: RtmpServerOptions): RtmpServer {
       onClosed: (c) => connections.delete(c),
       observer,
       isDraining: () => draining,
+      ...(opts.onIngestBytes === undefined ? {} : { onIngestBytes: opts.onIngestBytes }),
       register: (c, id) => void registry.set(id, c),
       unregister: (id) => void registry.delete(id),
     });

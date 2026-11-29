@@ -5,6 +5,8 @@ import { HlsStore } from "./hls/store.js";
 import { createHttpServer } from "./http/server.js";
 import { newBootId } from "./identity/index.js";
 import { createLogger } from "./log/index.js";
+import { createEngineMetrics } from "./metrics/engine.js";
+import { createMetricsServer } from "./metrics/server.js";
 import { createMediaPipeline } from "./media/pipeline.js";
 import { MetadataHub } from "./metadata/index.js";
 import { createRtmpServer } from "./rtmp/server.js";
@@ -33,13 +35,18 @@ async function run(config: Config): Promise<void> {
   // P3 design §6: the hub observes the store before any listener starts.
   const metadata = new MetadataHub({ nodeId: config.nodeId, bootId, metadata: config.metadata, store, logger });
   store.setObserver(metadata);
-  const http = createHttpServer({ config, logger, store, ...(tls.http === undefined ? {} : { tls: tls.http }) });
+  // P4 design §3, §4: absent when disabled, so the hot paths pay nothing.
+  const metrics = config.metrics.enabled
+    ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics() })
+    : undefined;
+  const http = createHttpServer({ config, logger, store, ...(metrics === undefined ? {} : { metrics }), ...(tls.http === undefined ? {} : { tls: tls.http }) });
   const drain = new DrainState((mode) => rtmp.setDraining(mode !== null));
   const rtmp = createRtmpServer({
     config,
     nodeId: config.nodeId,
     bootId,
     logger,
+    ...(metrics === undefined ? {} : { onIngestBytes: metrics.ingestBytes }),
     ...(tls.rtmps === undefined ? {} : { tls: tls.rtmps }),
     sinkFactory: (info, ctl) => createMediaPipeline({ hls: config.hls, logger, output: store.output(info.connectionId, info.streamId) }, ctl),
     observer: {
@@ -52,12 +59,17 @@ async function run(config: Config): Promise<void> {
       },
     },
   });
-  const control = createControlServer({ config, nodeId: config.nodeId, bootId, logger, rtmp, drain, metadata });
+  const control = createControlServer({ config, nodeId: config.nodeId, bootId, logger, rtmp, drain, metadata, ...(metrics === undefined ? {} : { metrics }) });
+  const metricsServer = metrics === undefined ? undefined : createMetricsServer({ config: config.metrics, logger, registry: metrics.registry });
 
   const h = await http.listen();
   logger.info("http listening", { host: h.host, port: h.port });
   const c = await control.listen();
   logger.info("control listening", { host: c.host, port: c.port });
+  if (metricsServer !== undefined) {
+    const m = await metricsServer.listen();
+    logger.info("metrics listening", { host: m.host, port: m.port });
+  }
   const r = await rtmp.listen();
   logger.info("rtmp listening", { host: config.rtmp.host, port: r.port });
   if (config.rtmps !== undefined && r.tlsPort !== undefined) logger.info("rtmps listening", { host: config.rtmps.host, port: r.tlsPort });
@@ -69,7 +81,7 @@ async function run(config: Config): Promise<void> {
     logger.info("engine stopping");
     try {
       await metadata.close(config.shutdown.flushTimeoutMs); // P3 design §6.2 step 4a: before the listeners close
-      await Promise.all([http.close(), control.close(), rtmp.close()]);
+      await Promise.all([http.close(), control.close(), rtmp.close(), ...(metricsServer === undefined ? [] : [metricsServer.close()])]);
       await events.flush(config.shutdown.flushTimeoutMs);
       store.close();
     } catch (e) {

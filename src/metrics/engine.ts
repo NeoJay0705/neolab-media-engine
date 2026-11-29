@@ -1,0 +1,88 @@
+import { performance } from "node:perf_hooks";
+import type { DrainMode } from "../control/server.js";
+import { Registry, type Counter, type Histogram, type Sample } from "./registry.js";
+
+/** The engine's metric set (P4 design §3). Counters and the histogram are pushed on the hot path, everything else is read at scrape time. */
+
+export type MediaKind = "playlist" | "blocking_playlist" | "media" | "other";
+
+/** Seconds; held requests include the hold time. */
+export const DURATION_BUCKETS: readonly number[] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
+
+/** Live state of one metadata subscription, read at scrape time. */
+export interface SubscriptionMetrics {
+  readonly id: string;
+  readonly backlogBytes: number;
+  readonly queuedMessages: number;
+  readonly coalescing: boolean;
+  readonly pendingAgeSeconds: number;
+}
+
+export interface EngineMetricSources {
+  connections(): number;
+  drainMode(): DrainMode;
+  subscriptions(): Iterable<SubscriptionMetrics>;
+}
+
+export interface EngineMetrics {
+  readonly registry: Registry;
+  /** Bytes of one RTMP/RTMPS socket `data` event. */
+  readonly ingestBytes: (n: number) => void;
+  /** Body bytes of one successful media response. */
+  readonly outputBytes: (n: number) => void;
+  /** Duration in seconds of one media-listener request. */
+  readonly mediaRequest: (kind: MediaKind, seconds: number) => void;
+  /** Duration in seconds of one control-listener request (not the subscribe route). */
+  readonly controlRequest: (seconds: number) => void;
+}
+
+const MEMORY_TYPES = { rss: "rss", heap_used: "heapUsed", heap_total: "heapTotal", external: "external", array_buffers: "arrayBuffers" } as const;
+const DRAIN_MODES = ["none", "api", "signal"] as const;
+
+export function createEngineMetrics(src: EngineMetricSources): EngineMetrics {
+  const registry = new Registry();
+  const one = (value: number): Sample[] => [{ value }];
+
+  registry.collected("gauge", "engine_rtmp_connections", "Registered RTMP/RTMPS connections.", () => one(src.connections()));
+  const ingest: Counter = registry.counter("engine_ingest_bytes_total", "Bytes read from RTMP/RTMPS sockets.");
+  const output: Counter = registry.counter("engine_output_bytes_total", "Body bytes of successful media responses.");
+
+  const duration: Histogram = registry.histogram("engine_http_request_duration_seconds", "HTTP request duration from the request event to the response finish or close.", ["listener", "kind"], DURATION_BUCKETS);
+  const media = {
+    playlist: duration.labels({ listener: "media", kind: "playlist" }),
+    blocking_playlist: duration.labels({ listener: "media", kind: "blocking_playlist" }),
+    media: duration.labels({ listener: "media", kind: "media" }),
+    other: duration.labels({ listener: "media", kind: "other" }),
+  } satisfies Record<MediaKind, { observe(v: number): void }>;
+  const api = duration.labels({ listener: "control", kind: "api" });
+
+  registry.collected("counter", "engine_event_loop_active_seconds_total", "Event loop active time.", () => one(performance.eventLoopUtilization().active / 1000));
+  registry.collected("counter", "engine_event_loop_idle_seconds_total", "Event loop idle time.", () => one(performance.eventLoopUtilization().idle / 1000));
+  registry.collected("counter", "engine_process_cpu_seconds_total", "Process user + system CPU time.", () => {
+    const u = process.cpuUsage();
+    return one((u.user + u.system) / 1e6);
+  });
+  registry.collected("gauge", "engine_memory_bytes", "Process memory by type.", () => {
+    const m = process.memoryUsage();
+    return Object.entries(MEMORY_TYPES).map(([type, key]) => ({ labels: { type }, value: m[key] }));
+  });
+  registry.collected("gauge", "engine_draining", "Draining mode (one series is 1).", () => {
+    const mode = src.drainMode() ?? "none";
+    return DRAIN_MODES.map((m) => ({ labels: { mode: m }, value: m === mode ? 1 : 0 }));
+  });
+
+  const perSub = (name: string, help: string, value: (s: SubscriptionMetrics) => number): void =>
+    registry.collected("gauge", name, help, () => [...src.subscriptions()].map((s) => ({ labels: { subscription: s.id }, value: value(s) })));
+  perSub("engine_metadata_subscription_backlog_bytes", "Bytes buffered in the response of a metadata subscription.", (s) => s.backlogBytes);
+  perSub("engine_metadata_subscription_queued_messages", "Messages queued, dirty or pending close for a metadata subscription.", (s) => s.queuedMessages);
+  perSub("engine_metadata_subscription_coalescing", "1 while the metadata subscription coalesces.", (s) => (s.coalescing ? 1 : 0));
+  perSub("engine_metadata_subscription_pending_age_seconds", "Age of the oldest pending update of a metadata subscription.", (s) => s.pendingAgeSeconds);
+
+  return {
+    registry,
+    ingestBytes: (n) => ingest.inc(n),
+    outputBytes: (n) => output.inc(n),
+    mediaRequest: (kind, seconds) => media[kind].observe(seconds),
+    controlRequest: (seconds) => api.observe(seconds),
+  };
+}

@@ -83,6 +83,7 @@ describe("main wiring", () => {
         events: { url: "http://127.0.0.1:1/events" },
         advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
         shutdown: { flushTimeoutMs: 500 },
+        metrics: { host: "127.0.0.1", port: 0 },
       }),
     );
     return p;

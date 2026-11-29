@@ -78,6 +78,12 @@ export interface HlsConfig {
   readonly retentionMs: number;
 }
 
+export interface MetricsConfig {
+  readonly enabled: boolean;
+  readonly host: string;
+  readonly port: number;
+}
+
 export interface Config {
   readonly nodeId: string;
   readonly rtmp: RtmpConfig;
@@ -91,6 +97,7 @@ export interface Config {
   readonly events: EventsConfig;
   readonly advertise: AdvertiseConfig;
   readonly shutdown: ShutdownConfig;
+  readonly metrics: MetricsConfig;
 }
 
 export class ConfigError extends Error {
@@ -126,7 +133,7 @@ export function parseConfig(raw: unknown): Config {
   const problems: string[] = [];
   if (!isObj(raw)) throw new ConfigError(["config must be a JSON object"]);
 
-  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown"];
+  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown", "metrics"];
   for (const k of Object.keys(raw)) {
     if (!topKeys.includes(k)) problems.push(`${k}: unknown key`);
   }
@@ -300,7 +307,7 @@ export function parseConfig(raw: unknown): Config {
   const metadata: MetadataConfig = {
     secret: raw.metadata === undefined ? "" : str(m, "metadata", "secret", undefined),
     batchMaxMessages: int(m, "metadata", "batchMaxMessages", 100, 1, 10000),
-    batchMaxWaitMs: int(m, "metadata", "batchMaxWaitMs", 20, 1, 60000),
+    batchMaxWaitMs: int(m, "metadata", "batchMaxWaitMs", 1, 1, 60000),
     noProgressTimeoutMs: int(m, "metadata", "noProgressTimeoutMs", 30000, 1000, MAX_TIMER_MS),
   };
   const e = requiredSection("events", ["url", "timeoutMs", "bufferSize"]);
@@ -321,6 +328,15 @@ export function parseConfig(raw: unknown): Config {
     flushTimeoutMs: int(sd, "shutdown", "flushTimeoutMs", 5000, 1, MAX_TIMER_MS),
   };
 
+  // metrics (P4 design §2)
+  const mt = section("metrics", ["enabled", "host", "port"]);
+  if (mt.enabled !== undefined && typeof mt.enabled !== "boolean") problems.push("metrics.enabled: must be a boolean");
+  const metrics: MetricsConfig = {
+    enabled: typeof mt.enabled === "boolean" ? mt.enabled : true,
+    host: str(mt, "metrics", "host", "0.0.0.0"),
+    port: int(mt, "metrics", "port", 9464, 0, 65535),
+  };
+
   if (problems.length > 0) throw new ConfigError(problems);
 
   return Object.freeze({
@@ -335,5 +351,6 @@ export function parseConfig(raw: unknown): Config {
     events: Object.freeze(events),
     advertise: Object.freeze(advertise),
     shutdown: Object.freeze(shutdown),
+    metrics: Object.freeze(metrics),
   });
 }

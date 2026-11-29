@@ -141,6 +141,15 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - an HLS viewer request generator that exercises blocking reloads and preload hints
   - a measurement of the batch N/T trade-off (added latency versus CPU and message rate)
 - R10.3 Capacity is not fixed in advance; it is measured per hardware after development. The design keeps streams independent, so that later sharding across workers or processes is possible.
+- R10.4 Metrics exposure (confirmed for P4): Prometheus text format at `GET /metrics` on a dedicated `metrics` listener with configurable host and port (default `0.0.0.0:9464`), enabled by default, without authentication. It is for the internal network only and must not be exposed publicly.
+- R10.5 Measurement method (confirmed for P4):
+  - Only the engine side is measured. Consumer throughput (playlist server, backend) is measured later by each private service.
+  - Hardware: one development machine. The engine process is pinned to 1 dedicated core (`taskset`, whole process, no worker pool); the load tools run on other cores. The result is the capacity of one engine process on one core.
+  - Load per stream: one RTMP publish of 1080p60, 6 Mbps H.264 with a 2 s keyframe interval plus AAC, encoded once and pushed with stream copy; one viewer that models a Shield (blocking playlist reload and preload-hint part requests); one metadata subscriber that subscribes to all streams and only counts.
+  - Capacity: the stream count is increased in steps until saturation, defined as ELU > 0.8, a viewer part lateness p99 > 500 ms, or a failed stream (dropped publish, viewer error, or ingest below 90 % of the published rate) (lateness = part arrival time minus its expected time on the real-time schedule; a blocking reload's response time is not used because it includes the normal wait for the next part). A basic figure first; steps and thresholds are tool parameters.
+  - N/T: measured at T ∈ {1, 5, 20, 50, 100} ms. The default T is the smallest T whose ELU exceeds that of T = 100 ms by at most 5 percentage points; the default N is 2 × the largest batch observed at that T near capacity, rounded up to a multiple of 100 (at most 10000), so that T decides when a batch is sent.
+  - A CPU profile of the engine is recorded at saturation.
+  - The report states the machine, the stream specification, the limits (load tools on the same host, loopback network, consumers not measured) and how to rerun.
 
 ## 11. Deferred (not in MVP)
 
@@ -175,4 +184,4 @@ Each phase is designed, implemented, reviewed and accepted before the next phase
 | P1 ingest-llhls | R2.2, R2.3, R3 (except R3.2), R4.1–R4.3, R4.5 (output isolation), R4.6, R4.7, R5 (except R5.5, R5.6). Close reasons are classified and logged only | A synthetic FFmpeg RTMP stream plays end to end through hls.js. Automated tests cover fail-closed admission, transcoding denial, cache headers, blocking reload and preload-hint holding, release on close, discontinuity and keyframe-aligned segmentation |
 | P2 lifecycle-control | R6, R8 (control API auth), R4.4, R4.5 (takeover), R9, R3.2, R5.5, R5.6 | A test backend (extending the R4.7 hook) receives events and calls the control API. Two engine instances verify cross-node takeover, event retries and gap reconciliation, and both draining modes |
 | P3 metadata-stream | R7, R8.2 (metadata auth), R9.6 (subscribable while draining), R3.4 / R4.5 / R5.4 in metadata | A minimal test playlist builder consumes only metadata and serves an LL-HLS playlist that hls.js plays. N/T use provisional defaults |
-| P4 observability-loadtest | R10; finalizes the N/T defaults | Load tools run reproducibly. A measurement report gives the N/T recommendation and per-hardware capacity |
+| P4 observability-loadtest | R10 (including R10.4, R10.5); finalizes the N/T defaults | Load tools run reproducibly. A measurement report gives the N/T recommendation and per-hardware capacity |

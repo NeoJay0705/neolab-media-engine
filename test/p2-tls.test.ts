@@ -78,7 +78,7 @@ interface Node {
 
 function spawnNode(config: Record<string, unknown>): Node {
   const cfg = join(dir, `cfg-${Math.random().toString(36).slice(2)}.json`);
-  writeFileSync(cfg, JSON.stringify({ nodeId: "node-tls", rtmp: { host: "127.0.0.1", port: 0 }, ...config }));
+  writeFileSync(cfg, JSON.stringify({ nodeId: "node-tls", rtmp: { host: "127.0.0.1", port: 0 }, metrics: { host: "127.0.0.1", port: 0 }, ...config }));
   const proc = spawn("node", ["dist/main.js", "--config", cfg], { stdio: ["ignore", "pipe", "pipe"] });
   children.add(proc);
   let out = "";

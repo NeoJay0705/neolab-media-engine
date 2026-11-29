@@ -57,6 +57,8 @@ export interface ConnectionDeps {
   isDraining: () => boolean;
   /** Adds the connection to the registry (it has a connectionId and is not closed). */
   register: (conn: RtmpConnection, connectionId: string) => void;
+  /** Called with the length of every socket `data` event. */
+  onIngestBytes?: (n: number) => void;
   /** Removes it again; called synchronously inside the logical close, before the observer's `closed`. */
   unregister: (connectionId: string) => void;
 }
@@ -112,7 +114,10 @@ export class RtmpConnection {
     });
 
     socket.setNoDelay(true);
-    socket.on("data", (d: Buffer) => this.onData(d));
+    socket.on("data", (d: Buffer) => {
+      deps.onIngestBytes?.(d.length);
+      this.onData(d);
+    });
     socket.on("end", () => this.close("disconnected", "peer_closed"));
     socket.on("close", () => {
       this.close("disconnected", "socket_closed");

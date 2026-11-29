@@ -1,9 +1,11 @@
 import type http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
+import { createEngineMetrics } from "../src/metrics/engine.js";
 import { render } from "../examples/playlist-builder/state.mjs";
 import { renderPlaylist } from "../src/hls/playlist.js";
 import type { PipelineOutput } from "../src/media/pipeline.js";
 import { Producer } from "./helpers/hls.js";
+import { parseProm } from "./helpers/prom.js";
 import { sleep, startHubServer, Subscriber, until, type HubFixture } from "./helpers/metadata.js";
 
 /*
@@ -405,4 +407,55 @@ describe("V5: slow consumers (real TCP)", () => {
     expect(sub.state.connections.get(LIVE)!.lastVer).toBe(f.store.snapshot(LIVE)!.ver);
     expect(render(sub.state.connections.get(LIVE), "")).toBe(engine(f, LIVE));
   }, 30000);
+});
+
+describe("V4: lag metrics of a slow reader (in-process)", () => {
+  it("backlog above the threshold, coalescing 1, queued > 0, pending age > 0 and increasing; after the reader resumes everything returns to 0", async () => {
+    fx = await startHubServer({ n: 20, t: 5, backlogThresholdBytes: THRESHOLD, hls: { maxSegmentDurationSec: 4 } });
+    const f = fx;
+    const metrics = createEngineMetrics({ connections: () => 0, drainMode: () => null, subscriptions: () => f.hub.subscriptionMetrics() });
+    const scrape = (): Record<"backlog" | "queued" | "coalescing" | "age", number | undefined> => {
+      const p = parseProm(metrics.registry.render());
+      const L = { subscription: "s1" };
+      return {
+        backlog: p.get("engine_metadata_subscription_backlog_bytes", L),
+        queued: p.get("engine_metadata_subscription_queued_messages", L),
+        coalescing: p.get("engine_metadata_subscription_coalescing", L),
+        age: p.get("engine_metadata_subscription_pending_age_seconds", L),
+      };
+    };
+    expect(scrape()).toEqual({ backlog: undefined, queued: undefined, coalescing: undefined, age: undefined });
+
+    const feeder = new Feeder(f.store.output(LIVE, "live-stream"));
+    const sub = await Subscriber.open(f.port, { streamIds: ["live-stream"] }, { mode: "paused" });
+    subs.push(sub);
+    await until(() => f.hub.stats().length === 1, 3000, "subscription");
+    expect(f.logs.some((l) => l.includes('"msg":"metadata subscription opened"') && l.includes('"subscription":"s1"') && l.includes('"remoteAddress":"127.0.0.1"') && l.includes('"filter":"streamIds"'))).toBe(true);
+    expect(scrape()).toMatchObject({ coalescing: 0, queued: 0, age: 0 });
+
+    await feedUntilCoalescing(f, feeder);
+    await plateau(f, feeder);
+    const a = scrape();
+    expect(a.backlog).toBeGreaterThan(THRESHOLD);
+    expect(a.coalescing).toBe(1);
+    expect(a.queued).toBeGreaterThan(0);
+    expect(a.age).toBeGreaterThan(0);
+    await sleep(120);
+    feeder.steps(10);
+    const b = scrape();
+    expect(b.coalescing).toBe(1);
+    expect(b.age!).toBeGreaterThan(a.age!);
+    expect(b.age!).toBeGreaterThanOrEqual(a.age! + 0.1);
+
+    sub.resume();
+    await sub.waitFor(() => !sum(f).coalescing, 15000, "leave coalescing");
+    await sub.waitFor(() => sub.state.connections.get(LIVE)?.lastVer === f.store.snapshot(LIVE)!.ver, 15000, "converge");
+    await sleep(50);
+    expect(scrape()).toMatchObject({ coalescing: 0, queued: 0, age: 0 });
+
+    // the series end with the subscription
+    sub.destroy();
+    await until(() => f.hub.subscriptionCount === 0, 3000, "subscription gone");
+    expect(scrape()).toEqual({ backlog: undefined, queued: undefined, coalescing: undefined, age: undefined });
+  }, 60000);
 });

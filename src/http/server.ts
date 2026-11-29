@@ -8,6 +8,8 @@ import { renderPlaylist } from "../hls/playlist.js";
 import type { ConnectionState, HlsStore } from "../hls/store.js";
 import { partCheck, playlistCheck, Waiters, type Check, type Held } from "../hls/waiters.js";
 import type { Logger } from "../log/index.js";
+import type { EngineMetrics, MediaKind } from "../metrics/engine.js";
+import { performance } from "node:perf_hooks";
 import type { TlsMaterial } from "../tls/index.js";
 
 /*
@@ -27,6 +29,8 @@ export interface HttpServerOptions {
   store: HlsStore;
   /** Serve HTTPS (HTTP/1.1) with this material instead of cleartext HTTP (design §7). */
   tls?: TlsMaterial;
+  /** Output bytes and request durations (P4 design §3); absent: not measured. */
+  metrics?: Pick<EngineMetrics, "outputBytes" | "mediaRequest">;
 }
 
 export interface HttpServer {
@@ -44,6 +48,7 @@ const CACHE_PLAYLIST = "no-cache";
 const CACHE_ERROR = "no-store";
 
 const PATH_RE = /^\/live\/([^/]+)\/([^/]+)$/;
+const MEDIA_FILE_RE = /^(init-[0-9]+\.mp4|seg-[0-9]+\.m4s|part-[0-9]+\.[0-9]+\.m4s)$/;
 const CANONICAL_INT = /^(0|[1-9][0-9]{0,14})$/;
 
 /** Canonical decimal only, so one resource has exactly one URL (cacheability). */
@@ -72,7 +77,12 @@ function sendOk(res: http.ServerResponse, contentType: string, cacheControl: str
 }
 
 export function createHttpServer(opts: HttpServerOptions): HttpServer {
-  const { config, logger, store } = opts;
+  const { config, logger, store, metrics } = opts;
+  /** Counts the body bytes of every successful response (design §3: `sendOk` only). */
+  const ok = (res: http.ServerResponse, contentType: string, cacheControl: string, body: Buffer): void => {
+    sendOk(res, contentType, cacheControl, body);
+    metrics?.outputBytes(body.length);
+  };
   const holdTimeoutMs = config.hls.holdTimeoutMs ?? 3 * config.hls.maxSegmentDurationSec * 1000;
   const waiters = new Waiters(store, holdTimeoutMs);
   const partTargetSec = config.hls.partTargetMs / 1000;
@@ -80,7 +90,7 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
 
   const servePlaylist = (res: http.ServerResponse, state: ConnectionState, blocking: boolean): void => {
     const body = Buffer.from(renderPlaylist(state.view()));
-    sendOk(res, PLAYLIST_TYPE, blocking ? CACHE_BLOCKING : CACHE_PLAYLIST, body);
+    ok(res, PLAYLIST_TYPE, blocking ? CACHE_BLOCKING : CACHE_PLAYLIST, body);
   };
 
   const hold = (res: http.ServerResponse, id: string, check: Check, onReady: (s: ConnectionState) => void): void => {
@@ -129,7 +139,7 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
   const handleMedia = (res: http.ServerResponse, id: string, file: string): void => {
     const state = store.get(id);
     if (!state) return sendError(res, 404, "not found");
-    const send = (b: Buffer | undefined): void => (b ? sendOk(res, MEDIA_TYPE, CACHE_MEDIA, b) : sendError(res, 404, "not found"));
+    const send = (b: Buffer | undefined): void => (b ? ok(res, MEDIA_TYPE, CACHE_MEDIA, b) : sendError(res, 404, "not found"));
 
     let m: RegExpExecArray | null;
     if ((m = /^init-([0-9]+)\.mp4$/.exec(file))) {
@@ -158,6 +168,18 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
   const shieldOk = config.http.shieldSecret === undefined ? undefined : bearerCheck(config.http.shieldSecret);
 
   const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+    let kind: MediaKind = "other";
+    if (metrics !== undefined) {
+      const t0 = performance.now();
+      let done = false;
+      const observe = (): void => {
+        if (done) return;
+        done = true;
+        metrics.mediaRequest(kind, (performance.now() - t0) / 1000);
+      };
+      res.once("finish", observe);
+      res.once("close", observe);
+    }
     try {
       if (shieldOk !== undefined && !shieldOk(req.headers.authorization)) return sendError(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });
       if (req.method !== "GET") return sendError(res, 405, "method not allowed", { Allow: "GET" });
@@ -170,7 +192,11 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       const m = PATH_RE.exec(url.pathname);
       if (!m) return sendError(res, 404, "not found");
       const [, id, file] = m as unknown as [string, string, string];
-      if (file === "llhls.m3u8") return handlePlaylist(res, id, url.searchParams);
+      if (file === "llhls.m3u8") {
+        kind = url.searchParams.has("_HLS_msn") ? "blocking_playlist" : "playlist";
+        return handlePlaylist(res, id, url.searchParams);
+      }
+      if (MEDIA_FILE_RE.test(file)) kind = "media";
       handleMedia(res, id, file);
     } catch (e) {
       logger.error("http handler failed", { error: (e as Error).message });

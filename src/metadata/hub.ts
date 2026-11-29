@@ -1,8 +1,10 @@
 import type http from "node:http";
+import { performance } from "node:perf_hooks";
 import type { MetadataConfig } from "../config/index.js";
 import type { HlsStore, StoreChange, StoreObserver } from "../hls/store.js";
 import type { Logger } from "../log/index.js";
 import { matchesFilter, parseSubscribeBody, type SubscribeFilter } from "./filter.js";
+import type { SubscriptionMetrics } from "../metrics/engine.js";
 import { changeMessage, closedMessage, helloMessage, snapshotEndMessage, streamMessage, type Message } from "./messages.js";
 
 /*
@@ -102,6 +104,10 @@ class Subscription {
   private dead = false;
   private readonly dirty = new Set<string>();
   private readonly pendingClosed = new Map<string, number>();
+  /** `performance.now()` when the queue went from empty to non-empty (metrics). */
+  private queueHeadAt = 0;
+  /** `performance.now()` of the first dirty/pendingClosed insertion while coalescing; cleared when coalescing ends (metrics). */
+  private dirtySince: number | undefined;
   private watchdog: NodeJS.Timeout | undefined;
   private lastLength = 0;
   private lastProgressAt = 0;
@@ -115,6 +121,8 @@ class Subscription {
   constructor(
     private readonly ctx: HubCtx,
     private readonly res: http.ServerResponse,
+    readonly id: string,
+    private readonly remote: string,
     readonly filter: SubscribeFilter,
     private readonly onGone: (s: Subscription) => void,
   ) {
@@ -134,7 +142,24 @@ class Subscription {
   start(): void {
     this.sendSnapshot();
     if (this.dead) return;
-    this.ctx.logger.info("metadata subscription opened", { ...this.filterFields(), known: this.known.size });
+    this.ctx.logger.info("metadata subscription opened", { subscription: this.id, ...this.filterFields(), remoteAddress: this.remote, known: this.known.size });
+  }
+
+  /** Live state for the metrics scrape (P4 design §3). */
+  metrics(now: number): SubscriptionMetrics {
+    let age = 0;
+    if (this.coalescing) {
+      if (this.dirtySince !== undefined && this.dirty.size + this.pendingClosed.size > 0) age = now - this.dirtySince;
+    } else if (this.queue.length > 0) {
+      age = now - this.queueHeadAt;
+    }
+    return {
+      id: this.id,
+      backlogBytes: this.res.writableLength,
+      queuedMessages: this.queue.length + this.dirty.size + this.pendingClosed.size,
+      coalescing: this.coalescing,
+      pendingAgeSeconds: Math.max(0, age) / 1000,
+    };
   }
 
   private filterFields(): Record<string, unknown> {
@@ -197,6 +222,7 @@ class Subscription {
   private push(msg: Message): void {
     this.queue.push(msg);
     if (this.queue.length === 1) {
+      this.queueHeadAt = performance.now();
       this.batchTimer = setTimeout(() => {
         this.batchTimer = undefined;
         this.flush();
@@ -225,6 +251,7 @@ class Subscription {
   change(connectionId: string, streamId: string, ver: number, change: StoreChange, msg: () => Message): void {
     if (this.dead || this.ending || !matchesFilter(this.filter, streamId)) return;
     if (this.coalescing) {
+      this.dirtySince ??= performance.now();
       this.dirty.add(connectionId);
       if (change.type === "ended") this.pendingClosed.set(connectionId, ver);
       return;
@@ -272,6 +299,7 @@ class Subscription {
 
   private leaveCoalescing(): void {
     this.coalescing = false;
+    this.dirtySince = undefined;
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = undefined;
   }
@@ -285,7 +313,7 @@ class Subscription {
     this.lastLength = len;
     this.drained = false;
     if (now - this.lastProgressAt >= this.ctx.noProgressMs) {
-      this.ctx.logger.warn("metadata subscription stalled", { ...this.filterFields(), noProgressMs: now - this.lastProgressAt, writableLength: len });
+      this.ctx.logger.warn("metadata subscription stalled", { subscription: this.id, ...this.filterFields(), noProgressMs: now - this.lastProgressAt, writableLength: len });
       this.destroy("stalled");
     }
   }
@@ -359,7 +387,7 @@ class Subscription {
     this.dirty.clear();
     this.pendingClosed.clear();
     this.onGone(this);
-    this.ctx.logger.info("metadata subscription closed", { ...this.filterFields(), reason: this.reason, known: this.known.size, durationMs: Date.now() - this.startedAt });
+    this.ctx.logger.info("metadata subscription closed", { subscription: this.id, ...this.filterFields(), reason: this.reason, known: this.known.size, durationMs: Date.now() - this.startedAt });
     this.known.clear();
     this.settle();
   }
@@ -368,6 +396,7 @@ class Subscription {
 export class MetadataHub implements StoreObserver {
   private readonly subs = new Set<Subscription>();
   private closing = false;
+  private nextId = 0;
   private readonly ctx: HubCtx;
 
   constructor(opts: MetadataHubOptions) {
@@ -394,6 +423,12 @@ export class MetadataHub implements StoreObserver {
   /** Read-only internal state of every subscription. */
   stats(): SubscriptionStats[] {
     return [...this.subs].map((s) => s.stats());
+  }
+
+  /** Live state of every subscription, for the metrics scrape (series disappear with the subscription). */
+  subscriptionMetrics(): SubscriptionMetrics[] {
+    const now = performance.now();
+    return [...this.subs].map((s) => s.metrics(now));
   }
 
   // ------------------------------------------------------------ StoreObserver
@@ -426,7 +461,7 @@ export class MetadataHub implements StoreObserver {
     if (this.closing) return sendError(res, 503, "shutting_down");
     if (res.destroyed) return;
     res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" });
-    const sub = new Subscription(this.ctx, res, filter, (s) => this.subs.delete(s));
+    const sub = new Subscription(this.ctx, res, `s${++this.nextId}`, req.socket?.remoteAddress ?? "", filter, (s) => this.subs.delete(s));
     this.subs.add(sub);
     sub.start();
   }

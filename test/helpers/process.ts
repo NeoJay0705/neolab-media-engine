@@ -64,6 +64,8 @@ export interface Node {
   rtmp: number;
   media: number;
   control: number;
+  /** Port of the metrics listener; 0 when it is disabled. */
+  metrics: number;
   mediaBase: string;
   api(method: string, path: string, o?: { token?: string | null; body?: unknown; raw?: string }): Promise<{ status: number; json: any; headers: Headers }>;
 }
@@ -80,7 +82,7 @@ export async function cleanupProcesses(): Promise<void> {
 
 export function writeConfig(extra: Record<string, unknown>): string {
   const p = join(dir, `cfg-${Math.random().toString(36).slice(2)}.json`);
-  writeFileSync(p, JSON.stringify({ nodeId: "node-p2", rtmp: { host: "127.0.0.1", port: 0 }, http: { host: "127.0.0.1", port: 0 }, ...extra }));
+  writeFileSync(p, JSON.stringify({ nodeId: "node-p2", rtmp: { host: "127.0.0.1", port: 0 }, http: { host: "127.0.0.1", port: 0 }, metrics: { host: "127.0.0.1", port: 0 }, ...extra }));
   return p;
 }
 
@@ -91,6 +93,8 @@ export interface NodeOptions {
   eventsUrl: string;
   controlPort?: number;
   shutdown?: Record<string, number>;
+  /** Merged over the generated config (top-level keys). */
+  config?: Record<string, unknown>;
 }
 
 export async function startNode(o: NodeOptions): Promise<Node> {
@@ -101,12 +105,15 @@ export async function startNode(o: NodeOptions): Promise<Node> {
     events: { url: o.eventsUrl },
     advertise: ADVERTISE,
     shutdown: o.shutdown ?? { flushTimeoutMs: 1000 },
+    ...o.config,
   });
   const node = spawnNode(cfg);
   const find = (msg: string): Promise<Record<string, unknown>> => waitFor(() => node.out().find((l) => l.msg === msg), 10000, msg);
   node.media = (await find("http listening")).port as number;
   node.control = (await find("control listening")).port as number;
   node.rtmp = (await find("rtmp listening")).port as number;
+  // "metrics listening" is logged before "rtmp listening"; absent when the listener is disabled.
+  node.metrics = (node.out().find((l) => l.msg === "metrics listening")?.port as number | undefined) ?? 0;
   node.mediaBase = `http://127.0.0.1:${node.media}`;
   return node;
 }
@@ -137,6 +144,7 @@ export function spawnNode(cfg: string): Node {
     rtmp: 0,
     media: 0,
     control: 0,
+    metrics: 0,
     mediaBase: "",
     async api(method, path, o = {}) {
       const headers: Record<string, string> = {};
@@ -159,13 +167,13 @@ export interface Env {
   node: Node;
 }
 
-export async function setup(shutdown?: Record<string, number>): Promise<Env> {
+export async function setup(shutdown?: Record<string, number>, config?: Record<string, unknown>): Promise<Env> {
   const receiver = await startReceiver();
   closers.push(() => receiver.close());
   const env = { receiver, hookCalls: 0 } as Env;
   env.hook = await startHookServer({ secret: HOOK_SECRET, keys: { [STREAM_KEY]: "stream-p2" }, port: 0, host: "127.0.0.1", onRequest: () => void env.hookCalls++ });
   closers.push(() => env.hook.close());
-  env.node = await startNode({ hookUrl: `http://127.0.0.1:${env.hook.port}/`, eventsUrl: receiver.url, ...(shutdown === undefined ? {} : { shutdown }) });
+  env.node = await startNode({ hookUrl: `http://127.0.0.1:${env.hook.port}/`, eventsUrl: receiver.url, ...(shutdown === undefined ? {} : { shutdown }), ...(config === undefined ? {} : { config }) });
   return env;
 }
 

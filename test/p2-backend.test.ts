@@ -97,6 +97,7 @@ async function startNodeOnce(o: NodeOptions): Promise<Node> {
       events: { url: o.eventsUrl, ...o.events },
       advertise: { mediaUrl: "http://media.test:8080", controlUrl: `http://127.0.0.1:${controlPort}` },
       shutdown: { flushTimeoutMs: 1000 },
+      metrics: { host: "127.0.0.1", port: 0 },
     }),
   );
   const proc = spawn("node", ["dist/main.js", "--config", cfgPath], { stdio: ["ignore", "pipe", "pipe"] });
