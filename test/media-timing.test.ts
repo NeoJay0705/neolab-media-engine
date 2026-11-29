@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { parseAudioSpecificConfig } from "../src/media/aac.js";
 import { parseVideoTag } from "../src/media/flv.js";
 import { buildPart } from "../src/media/fmp4.js";
 import { createMediaPipeline } from "../src/media/pipeline.js";
@@ -168,5 +169,84 @@ describe("signed composition time", () => {
       writeFileSync(f, Buffer.concat([init, ...rec.of("part").filter((p) => p.msn === msn).map((p) => p.bytes)]));
       expect(ffmpegDecode(f), `segment ${msn}`).toEqual({ status: 0, stderr: "" });
     }
+  });
+});
+
+describe("V4: AAC frame length and HE-AAC metadata in the pipeline (R3.15)", () => {
+  const AAC = Buffer.from([0xaf, 0x01, 0x21, 0x20, 0x00]);
+  const cfgTag = (asc: number[]): Buffer => Buffer.from([0xaf, 0x00, ...asc]);
+  // 00010 0011 0010 1 0 0: AAC-LC, 48 kHz, stereo, frameLengthFlag = 1 (960 samples)
+  const ASC_960 = [0x11, 0x94];
+  // 11101 0110 0001 0011 00010 000: type 29 (PS), core 24 kHz, mono core, output 48 kHz, core AAC-LC, 1024 samples
+  const ASC_PS = [0xeb, 0x09, 0x88, 0x00];
+
+  function run(asc: number[], audioStepMs: number, seconds: number) {
+    const videoCfg = a.find((t) => t.type === 9 && t.body[1] === 0)!;
+    const video = a.filter((t) => t.type === 9 && t.body[1] === 1 && t.ts <= seconds * 1000);
+    const audio: FlvTag[] = [];
+    for (let ts = 0; ts <= seconds * 1000; ts += audioStepMs) audio.push({ type: 8, ts, body: AAC });
+    const merged = [...video, ...audio].sort((x, y) => x.ts - y.ts || (x.type === 9 ? -1 : 1));
+    const rec = recorder();
+    const sink = createMediaPipeline({ hls: HLS, logger: rec.logger, output: rec.output, now: () => NOW }, rec.ctl);
+    sink.onVideo(0, videoCfg.body);
+    sink.onAudio(0, cfgTag(asc));
+    feed(sink, merged);
+    return { rec, sink };
+  }
+
+  it("960-sample config: audio sample durations are 960 ticks at non-final part cuts and at the final flush", () => {
+    expect(parseAudioSpecificConfig(Buffer.from(ASC_960)).samplesPerFrame).toBe(960);
+    // 48 kHz, 960 samples = 20 ms exactly, so the audio clock and the RTMP clock agree
+    const { rec, sink } = run(ASC_960, 20, 1.2);
+    sink.close("unpublished");
+    expect(rec.of("fail")).toEqual([]);
+    const parts = rec.of("part");
+    expect(parts.length).toBeGreaterThanOrEqual(3); // several non-final cuts plus the final flush
+    let prevEnd: number | null = null;
+    parts.forEach((p, i) => {
+      const aud = parseMoof(p.bytes).find((t) => t.trackId === 2)!;
+      expect(aud.samples.length, `part ${i}`).toBeGreaterThan(0);
+      for (const s of aud.samples) expect(s.duration, `part ${i}`).toBe(960);
+      if (prevEnd !== null) expect(aud.baseDts, `part ${i} continuous`).toBe(prevEnd);
+      prevEnd = aud.baseDts + aud.samples.length * 960;
+    });
+  });
+
+  it("960-sample config: the 'RTMP clock moved forward by more than one frame' rule uses 960", () => {
+    const videoCfg = a.find((t) => t.type === 9 && t.body[1] === 0)!;
+    const video = a.filter((t) => t.type === 9 && t.body[1] === 1 && t.ts <= 700);
+    // 48 kHz, 960 samples. Frame 3 (ts 101 ms = 4848 ticks) is 1008 ticks ahead of the grid (3840): more than 960 but
+    // not more than 1024, so only the 960-sample rule moves it forward.
+    const audioTs = [40, 60, 101, 120];
+    const audio = audioTs.map((ts): FlvTag => ({ type: 8, ts, body: AAC }));
+    const merged = [...video, ...audio].sort((x, y) => x.ts - y.ts || (x.type === 9 ? -1 : 1));
+    const rec = recorder();
+    const sink = createMediaPipeline({ hls: HLS, logger: rec.logger, output: rec.output, now: () => NOW }, rec.ctl);
+    sink.onVideo(0, videoCfg.body);
+    sink.onAudio(0, cfgTag(ASC_960));
+    feed(sink, merged);
+    sink.close("unpublished");
+    const dts = audioDts(parseMoof(rec.of("part")[0]!.bytes).find((t) => t.trackId === 2)!);
+    // 40 ms = 1920 ticks, grid +960; 101 ms moves forward to 4848; then the grid continues in 960 steps (120 ms = 5760 < 5808)
+    expect(dts).toEqual([1920, 2880, 4848, 5808]);
+  });
+
+  it("InitInfo carries the output sample rate and channels: HE-AAC v2 (core 24 kHz) -> 48000 Hz, 2 channels, mp4a.40.29", () => {
+    const { rec, sink } = run(ASC_PS, 43, 1);
+    sink.close("unpublished");
+    expect(rec.of("fail")).toEqual([]);
+    const init = rec.of("init")[0]!;
+    expect(init.info).toMatchObject({ channels: 2, sampleRate: 48000 });
+    expect(init.info.codecs.endsWith(",mp4a.40.29")).toBe(true);
+    // 24 kHz core: 1024 ticks per frame in the part, core-rate timescale
+    const aud = parseMoof(rec.of("part")[0]!.bytes).find((t) => t.trackId === 2)!;
+    for (const s of aud.samples.slice(0, -1)) expect(s.duration).toBe(1024);
+  });
+
+  it("AAC-LC 44.1 kHz stays mp4a.40.2 with the core rate in InitInfo", () => {
+    const { rec, sink } = run([0x12, 0x10], 23, 1);
+    sink.close("unpublished");
+    expect(rec.of("init")[0]!.info).toMatchObject({ channels: 2, sampleRate: 44100 });
+    expect(rec.of("init")[0]!.info.codecs.endsWith(",mp4a.40.2")).toBe(true);
   });
 });

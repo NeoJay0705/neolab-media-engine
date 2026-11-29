@@ -12,7 +12,9 @@
     "maxConnections": 1000,
     "maxIngestBitrate": 20000000,
     "ingestBitrateWindowSec": 10,
-    "proxyProtocol": false
+    "proxyProtocol": false,
+    "timestampToleranceMs": 100,
+    "timestampJumpMs": 5000
   },
   "hook": {
     "url": "http://127.0.0.1:3000/hook",

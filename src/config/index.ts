@@ -17,6 +17,10 @@ export interface RtmpConfig {
   readonly maxIngestBitrate: number;
   readonly ingestBitrateWindowSec: number;
   readonly proxyProtocol: boolean;
+  /** A backward step up to this size is corrected (R3.12). */
+  readonly timestampToleranceMs: number;
+  /** A forward step beyond this (or a backward one beyond the tolerance) starts a new discontinuity range (R3.13). */
+  readonly timestampJumpMs: number;
 }
 
 export interface TlsConfig {
@@ -234,8 +238,8 @@ export function parseConfig(raw: unknown): Config {
   } else nodeId = raw.nodeId;
 
   // rtmp
-  const r = section("rtmp", ["host", "port", "idleTimeoutMs", "startupTimeoutMs", "noMediaTimeoutMs", "stallTimeoutMs", "maxConnectionDurationMs", "maxMessageBytes", "maxConnections", "maxStreams", "maxIngestBitrate", "ingestBitrateWindowSec", "proxyProtocol"]);
-  const rtmp: RtmpConfig = {
+  const r = section("rtmp", ["host", "port", "idleTimeoutMs", "startupTimeoutMs", "noMediaTimeoutMs", "stallTimeoutMs", "maxConnectionDurationMs", "maxMessageBytes", "maxConnections", "maxStreams", "maxIngestBitrate", "ingestBitrateWindowSec", "proxyProtocol", "timestampToleranceMs", "timestampJumpMs"]);
+  const rtmp: { -readonly [K in keyof RtmpConfig]: RtmpConfig[K] } = {
     host: str(r, "rtmp", "host", "0.0.0.0"),
     port: int(r, "rtmp", "port", 1935, 0, 65535),
     idleTimeoutMs: int(r, "rtmp", "idleTimeoutMs", 10000, 1),
@@ -249,6 +253,8 @@ export function parseConfig(raw: unknown): Config {
     maxIngestBitrate: int(r, "rtmp", "maxIngestBitrate", 20000000, 0),
     ingestBitrateWindowSec: int(r, "rtmp", "ingestBitrateWindowSec", 10, 1, 60),
     proxyProtocol: bool(r, "rtmp", "proxyProtocol"),
+    timestampToleranceMs: int(r, "rtmp", "timestampToleranceMs", 100, 0, 1000),
+    timestampJumpMs: 0, // set after hls (the default depends on hls.maxSegmentDurationSec)
   };
 
   if (rtmp.stallTimeoutMs >= rtmp.noMediaTimeoutMs) {
@@ -330,6 +336,19 @@ export function parseConfig(raw: unknown): Config {
     ...(holdTimeoutMs === undefined ? {} : { holdTimeoutMs }),
     retentionMs: int(l, "hls", "retentionMs", 60000, 1),
   };
+
+  // rtmp.timestampJumpMs (P6 design §2): the default needs hls.maxSegmentDurationSec
+  rtmp.timestampJumpMs = int(r, "rtmp", "timestampJumpMs", Math.min(5000, maxSegmentDurationSec * 500), 1);
+  if (rtmp.timestampJumpMs <= rtmp.timestampToleranceMs) {
+    problems.push(
+      `rtmp.timestampJumpMs: must be > rtmp.timestampToleranceMs (${r.timestampJumpMs === undefined ? "default " : ""}${rtmp.timestampJumpMs} <= ${rtmp.timestampToleranceMs})`,
+    );
+  }
+  if (rtmp.timestampJumpMs >= maxSegmentDurationSec * 1000) {
+    problems.push(
+      `rtmp.timestampJumpMs: must be < hls.maxSegmentDurationSec * 1000 (${r.timestampJumpMs === undefined ? "default " : ""}${rtmp.timestampJumpMs} >= ${maxSegmentDurationSec * 1000})`,
+    );
+  }
 
   // control, metadata, events, advertise, shutdown
   const c = requiredSection("control", ["host", "port", "secret"]);

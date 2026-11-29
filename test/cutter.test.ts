@@ -54,7 +54,7 @@ describe("cutter", () => {
       let audioDts = 0;
       let audioCount = 0;
       input.forEach((f, i) => {
-        if (i === 0) cutter.begin(vs(f.tsMs, true), { discontinuity: false, audioRate });
+        if (i === 0) cutter.begin(vs(f.tsMs, true), { discontinuity: false, audioRate, audioFrameSamples: 1024 });
         else cutter.pushVideo(vs(f.tsMs, f.key));
         // audio with DTS up to this video timestamp
         while ((audioDts * 1000) / audioRate <= f.tsMs) {
@@ -117,7 +117,7 @@ describe("cutter", () => {
 
   it("a part holds audio with DTS before the cut; audio arriving after the cut goes to the next part", () => {
     const { cutter, events } = setup();
-    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     const a = (n: number): AudioSample => ({ dts: n * 1024, duration: 0, data: Buffer.alloc(1) });
     for (let i = 0; i < 20; i++) cutter.pushAudio(a(i)); // up to ~405 ms
     for (let k = 1; k <= 12; k++) cutter.pushVideo(vs(k * 33, false));
@@ -139,7 +139,7 @@ describe("cutter", () => {
   it("a 0.8 s inter-frame gap yields one over-target part and a part_exceeds_target warning", () => {
     const { cutter, events, logs } = setup();
     let t = 0;
-    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     for (let i = 1; i < 60; i++) {
       t = Math.round((i * 1000) / 30) + (i >= 15 ? 800 : 0);
       cutter.pushVideo(vs(t, false));
@@ -159,7 +159,7 @@ describe("cutter", () => {
 
   it("segment_too_long is reported as soon as the open segment plus the last frame duration passes the maximum, before any keyframe", () => {
     const { cutter } = setup();
-    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     let result: string | undefined;
     let t = 0;
     while (!result) {
@@ -175,7 +175,7 @@ describe("cutter", () => {
   it("no segment's rounded EXTINF exceeds TARGETDURATION, also at low fps: the last frame's duration counts", () => {
     // 2 fps: the segment would end at 12.5 s when flushed after the frame at 12 s (EXTINF rounds to 13 > 12)
     const { cutter, events } = setup();
-    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     let failedAt = -1;
     for (let t = 500; t <= 14000; t += 500) {
       if (cutter.pushVideo(vs(t, false)) === "segment_too_long") {
@@ -192,7 +192,7 @@ describe("cutter", () => {
 
   it("a congestion gap does not widen the keyframe tolerance: a keyframe 233 ms before the target after a 0.8 s gap does not close the segment", () => {
     const { cutter, events } = setup();
-    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     const starts = (): number[] => events.flatMap((e) => (e.e === "segmentStart" ? [e.startDts / 90] : []));
     let t = 0;
     for (let i = 1; i <= 28; i++) {
@@ -209,7 +209,7 @@ describe("cutter", () => {
     expect(starts()).toEqual([0, 2133]);
     // and a keyframe within half a normal frame below the target still closes (ms rounding tolerance kept)
     const b = setup();
-    b.cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    b.cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     for (let i = 1; i <= 14; i++) b.cutter.pushVideo(vs(Math.round((i * 1000) / 30), false));
     b.cutter.pushVideo(vs(1300, false)); // 0.8 s gap
     for (let i = 1; i <= 21; i++) b.cutter.pushVideo(vs(1300 + Math.round((i * 1000) / 30), false));
@@ -219,7 +219,7 @@ describe("cutter", () => {
 
   it("a keyframe within half a frame below the segment target (ms rounding) closes the segment", () => {
     const { cutter, events } = setup();
-    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     for (let i = 1; i <= 59; i++) cutter.pushVideo(vs(Math.round((i * 1000) / 30), false));
     cutter.pushVideo(vs(1999, true)); // 1999 ms < 2000 ms target, but within half of a 33 ms frame
     const starts = events.flatMap((e) => (e.e === "segmentStart" ? [e.startDts / 90] : []));
@@ -228,7 +228,7 @@ describe("cutter", () => {
 
   it("a keyframe more than half a frame below the segment target does not close the segment", () => {
     const { cutter, events } = setup();
-    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     for (let i = 1; i <= 59; i++) cutter.pushVideo(vs(Math.round((i * 1000) / 30), false));
     cutter.pushVideo(vs(1980, true)); // 20 ms early > 16.7 ms
     expect(events.filter((e) => e.e === "segmentStart")).toHaveLength(1);
@@ -237,7 +237,7 @@ describe("cutter", () => {
   it("segmentEnd reports videoFrames and the real DTS of the segment's first and last video sample (P5 D4)", () => {
     const { cutter, events } = setup();
     const all = frames(30, 4, 60); // keyframes at 0 and 2000 ms
-    cutter.begin(vs(all[0]!.tsMs, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(all[0]!.tsMs, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     for (const f of all.slice(1)) cutter.pushVideo(vs(f.tsMs, f.key));
     cutter.flush();
     const ends = events.flatMap((e) => (e.e === "segmentEnd" ? [e] : []));
@@ -249,9 +249,27 @@ describe("cutter", () => {
 
   it("a flush right after the start reports the one frame (first == last DTS)", () => {
     const { cutter, events } = setup();
-    cutter.begin(vs(1000, true), { discontinuity: false, audioRate: 48000 });
+    cutter.begin(vs(1000, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: 1024 });
     cutter.flush();
     const end = events.flatMap((e) => (e.e === "segmentEnd" ? [e] : []))[0]!;
     expect(end).toMatchObject({ videoFrames: 1, firstVideoDts: 1000 * 90, lastVideoDts: 1000 * 90 });
+  });
+
+  it("audioFrameSamples is the duration of the held audio sample at a non-final cut and at the final flush (R3.15)", () => {
+    for (const n of [960, 1024]) {
+      const { cutter, events } = setup();
+      cutter.begin(vs(0, true), { discontinuity: false, audioRate: 48000, audioFrameSamples: n });
+      for (let i = 0; i < 20; i++) cutter.pushAudio({ dts: i * n, duration: 0, data: Buffer.alloc(1) }); // last (held) one before the cut
+      for (let k = 1; k <= 16; k++) cutter.pushVideo(vs(k * 33, false)); // 495 + 33 + 1 > 500: cut, no audio after it
+      cutter.pushAudio({ dts: 20 * n, duration: 0, data: Buffer.alloc(1) });
+      cutter.flush(); // final flush: holds one audio sample
+      const ps = parts(events);
+      expect(ps).toHaveLength(2);
+      // non-final cut: the held sample (index 19) is flushed with the configured frame length
+      expect(ps[0]!.audio).toHaveLength(20);
+      expect(ps[0]!.audio.map((x) => x.duration)).toEqual(Array.from({ length: 20 }, () => n));
+      // final flush: the last held sample too
+      expect(ps[1]!.audio.map((x) => x.duration)).toEqual([n]);
+    }
   });
 });

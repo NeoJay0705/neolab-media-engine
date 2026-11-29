@@ -1,6 +1,6 @@
 # Media Engine Core — Requirements
 
-Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). P5 requirements (marked "(P5)") were confirmed by the user after P4 and revised after a read-only review (round 1). Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
+Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). P5 requirements (marked "(P5)") were confirmed by the user after P4 and revised after a read-only review (round 1). P6 and P7 requirements (marked "(P6)", "(P7)") are proposed after P5 from the §11.2 groups 4–7 evaluation (§11.3), revised after a read-only review (round 1) and confirmed by the user. Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
 Source: the user's private streaming-protocol survey and the requirement discussion. Survey proposals are not requirements unless listed here.
 
 ## 1. Goal and scope
@@ -44,6 +44,13 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - Maximum concurrent admission hook calls (default 100). A publish that would exceed it is rejected before the hook, with `closed` reason `rejected`.
 - R3.8 (P5) Per-connection ingest bitrate cap: when the average ingest bitrate of a publishing connection over a configurable window (default 10 s) exceeds the cap (default 20 Mbps; 0 disables it), the connection closes with reason `limit_exceeded`.
 - R3.9 (P5) PROXY protocol v1 and v2 on the RTMP and RTMPS listeners, enabled per listener by configuration (default disabled). When enabled, the version is detected automatically, the header is read before the RTMP handshake (and before TLS on RTMPS), the address from the header is the connection's source address (R4.2, logs), and a connection without a valid header is closed with no `connectionId`. For a valid header that carries no client address (v1 `UNKNOWN`, v2 `LOCAL` or `AF_UNSPEC`), the socket peer address is used.
+- R3.10 (P6) Encoder compatibility. Target encoders are OBS-based desktop tools and mobile apps (PRISM Live Studio, Streamlabs; iOS and Android). The behaviors in R3.11–R3.16 (selected by the rule in §11.3) do not close the connection.
+- R3.11 (P6) Codec configuration (sequence header) tags and ignored tags are excluded from timestamp tracking (order check, R3.12 correction, R3.13 jump detection and R3.14 wrap extension) and do not update the track's last timestamp, so a configuration re-sent mid-stream with a zero or stale timestamp is accepted. A re-sent configuration that is unchanged has no effect on the output; a changed one follows R3.4.
+- R3.12 (P6) A small backward timestamp step behind the track's last accepted timestamp, within a configurable tolerance, is corrected so that output timestamps never decrease.
+- R3.13 (P6) A large timestamp jump (forward beyond a configurable threshold, or backward beyond the R3.12 tolerance) starts a new discontinuity range in the output and metadata, as in R3.4 but reusing the current init segment when the codec configuration did not change (the metadata protocol document is updated to match, R7.8). Within each range audio and video stay aligned on one timeline, and a jump seen on both tracks produces one discontinuity. `PROGRAM-DATE-TIME` is re-anchored to wall-clock time at the new range. The forward threshold is below the R5.1 maximum segment duration, and R5.1 still applies, including while waiting for the first keyframe of the new range.
+- R3.14 (P6) The 32-bit RTMP timestamp wraps around (RTMP serial-number arithmetic); the engine extends it to a continuous timeline instead of treating the wrap as a decrease.
+- R3.15 (P6) AAC: explicit SBR / PS signalling in the AudioSpecificConfig (HE-AAC, HE-AAC v2; both the hierarchical object types 5 / 29 and the backward-compatible sync extension) gives the matching codec string, output channel count and output sample rate in metadata (R7.3). The output audio timing uses the true access-unit duration: core samples per frame (1024 or 960, from `frameLengthFlag`) at the core sample rate, with a consistent fMP4 audio timescale.
+- R3.16 (P6) RTMP protocol coverage: the server answers both the simple and the digest-based (complex) handshake; unpacks aggregate messages (type 22) and dispatches their sub-messages (a malformed aggregate still closes with `protocol_error`); handles AMF3 command messages (type 17) as AMF0 commands after their leading format byte (full AMF3 value encoding stays unsupported, R3.3); and ignores AMF3 data messages (type 15) like AMF0 data.
 
 ## 4. Admission
 
@@ -134,6 +141,11 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - Deployments must configure a matching orchestrator termination grace period.
 - R9.5 A crash loses all in-memory connection state, and no state is persisted. Recovery relies on encoder reconnect plus `bootId` fencing by private services.
 - R9.6 A draining engine stays subscribable and queryable until its connection count reaches zero. A reconnect may land on another engine; the private services must handle a stream moving between engines.
+- R9.7 (P7) Credential reload without restart. On SIGHUP the engine re-reads its configuration file and the configured TLS certificate and key files (also when their paths are unchanged), and applies new TLS certificates and keys (RTMPS, HTTP output) and new shared secrets (`hook.secret`, `control.secret`, `http.shieldSecret`, `metadata.secret`). Existing connections, including metadata subscriptions, stay open; new TLS connections, later requests and new subscriptions use the new values.
+  - Each inbound secret (control, Shield, metadata) accepts one or more non-empty values (a single value stays valid), checked in constant time, so the old and new values are both valid during a rotation.
+  - The outbound `hook.secret` switches at reload for both admission hook calls and lifecycle event deliveries, including retries of queued events.
+  - Validation is all-or-nothing: an invalid file, certificate, key or secret fails the reload and keeps every running value unchanged. Changes to keys that cannot be reloaded (including enabling or disabling RTMPS, HTTP output TLS or the Shield credential check) are ignored with a warning; they need a restart.
+  - Each reload logs its result, never secret values or key material, and counts it in a metric (R10.6).
 
 ## 10. Observability and load testing
 
@@ -172,6 +184,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   | Events dropped (buffer overflow) and failed event deliveries | Any drop or sustained failures → check the backend event endpoint |
   | Closed connections that have a `connectionId` (matching R6.1 `closed`), by reason | Spikes of `protocol_error`, `timeout` or `limit_exceeded` → check encoders or the network |
   | HTTP responses on the media and control listeners by listener and status code, excluding health endpoints (hold timeouts included) | 5xx or 401 spikes → check load or Shield credentials |
+  | (P7) Credential reloads by result (success, failure) | A failure → fix the configuration file and reload again |
 
 - R10.7 (P5) Logs: the log level is configurable (default `info`). Per-RTMP-command logs are at `debug`. Every close of a connection that has a `connectionId` logs one line at `info` or above with `connectionId`, `streamId` (when known), reason, detail (when present, for example which limit was hit), source address and duration. Closes before a `connectionId` exists (idle, TCP connection limit, invalid PROXY header) log at most at `debug`. Every warning about a connection that has a `connectionId` carries it.
 
@@ -185,7 +198,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 
 ### 11.1 Post-MVP candidates (each needs evaluation)
 
-Source: a read-only functional gap review after P4; the main agent checked each finding against `src/`. C1, C2 (as R3.8), C3, C4, C7, C8 and C10 were adopted for P5 (R3.7–R3.9, R5.1, R7.3, R7.7, R7.8, R9.3, R10.6, R10.7); per-source-address limits were not adopted. **The others are not requirements yet.** A candidate becomes a requirement only after its evaluation question is answered and the user confirms it.
+Source: a read-only functional gap review after P4; the main agent checked each finding against `src/`. C1, C2 (as R3.8), C3, C4, C7, C8 and C10 were adopted for P5 (R3.7–R3.9, R5.1, R7.3, R7.7, R7.8, R9.3, R10.6, R10.7); per-source-address limits were not adopted. C5, C6 and the handshake/message-type findings were adopted for P6 (R3.10–R3.16) and C9 for P7 (R9.7); C11–C14 and D5 stay deferred (§11.3). Deferred items are not requirements; one becomes a requirement only after its evaluation question is answered and the user confirms it.
 
 | ID | Candidate | Scenario | Current behavior (evidence) | Evaluate before adopting |
 |---|---|---|---|---|
@@ -206,7 +219,7 @@ Source: a read-only functional gap review after P4; the main agent checked each 
 
 ### 11.2 Priority and grouping of the deferred items and candidates
 
-This covers the deferred items D1–D5 (§11) and the candidates C1–C14 (§11.1). Groups 1–3 were adopted for P5 (see §11.1, without per-source-address limits); the remaining items need evaluation before adoption. Items in one group share code paths or a decision, so they are evaluated and delivered together. The order is by impact: failures that affect every stream on a node come first, and business-dependent features come last. D1–D4 are large features; each is its own phase, decided by the business, and starts only after its prerequisite groups.
+This covers the deferred items D1–D5 (§11) and the candidates C1–C14 (§11.1). Groups 1–3 were adopted for P5 (see §11.1, without per-source-address limits); groups 4–7 were evaluated after P5 (§11.3). Items in one group share code paths or a decision, so they are evaluated and delivered together. The order is by impact: failures that affect every stream on a node come first, and business-dependent features come last. D1–D4 are large features; each is its own phase, decided by the business, and starts only after its prerequisite groups.
 
 | Order | Group | Items | Why together | Why this order |
 |---|---|---|---|---|
@@ -224,6 +237,27 @@ This covers the deferred items D1–D5 (§11) and the candidates C1–C14 (§11.
 | D2 E-RTMP | 4 | Extends the same codec signalling and input parsing as C5/C6 |
 | D3 SRT, WHIP | 1, 4 | New ingest listeners need the C1 limits and the real source address (C3), and the same timestamp handling as C5 |
 | D4 Recording and DVR | 1 | A long window cannot stay in memory; this shapes the C2 per-connection memory cap |
+
+### 11.3 Evaluation of groups 4–7 (after P5)
+
+Source: a read-only study of the code and issue trackers of OvenMediaEngine (behavior only, AGPL code not copied), SRS, MediaMTX (with its RTMP library) and nginx-rtmp-module, checked by the main agent against `src/`. Selection rule: a behavior is supported when the RTMP/FLV/AAC specifications allow it or at least two established open-source servers handle it, the engine would otherwise close the stream or produce wrong output, and the cost is reasonable. No encoder captures were used: targets include Android, which cannot be tested, so the rule in R3.10 applies to every platform alike. Real-device publishing from iOS (PRISM, Streamlabs) is an acceptance check after implementation; Android remains an untested risk.
+
+| Item | Decision | Evidence and reason |
+|---|---|---|
+| C5 (a) config or ignored tag with an old timestamp | Adopted (R3.11) | Re-sent configs from real devices (https://github.com/ossrs/srs/issues/2776 on a resolution change; https://github.com/bluenviron/mediamtx/issues/6132 from FFmpeg `flvenc`, whose empty configs stay rejected); the order check in `src/media/pipeline.ts` runs before tag parsing |
+| C5 (c) small backward jitter | Adopted (R3.12) | OME, SRS and nginx-rtmp treat it as non-fatal; 1 ms DTS steps from real encoders (https://github.com/bluenviron/mediamtx/issues/1002) |
+| Large timestamp jumps | Adopted (R3.13) | Timestamp jump on resolution change (srs#2776); a forward jump beyond the maximum segment duration currently closes with `segment_too_long`, and a backward one with `timestamp_decreasing` |
+| C5 (b) 32-bit wrap | Adopted (R3.14) | Defined by RTMP; handled by OME, SRS and nginx-rtmp; `src/rtmp/chunk.ts` wraps with `>>> 0` |
+| C6 HE-AAC | Adopted (R3.15) | Defined by ISO/IEC 14496-3; hierarchical signalling is parsed by OME, MediaMTX and nginx-rtmp (SRS has a TODO); the engine reads only the object type, first sample rate and channel configuration and fixes 1024 samples per frame |
+| Digest handshake | Adopted (R3.16) | Streamlabs compatibility fix in MediaMTX (https://github.com/bluenviron/mediamtx/pull/1398); implemented by nginx-rtmp, SRS and MediaMTX; `src/rtmp/handshake.ts` has the simple handshake only |
+| Aggregate and AMF3 messages | Adopted (R3.16) | Defined by RTMP; handled by nginx-rtmp and SRS; currently `protocol_error` |
+| Large initial timestamp | Not needed | Already handled (64-bit `tfdt`) |
+| D5 stall by media time | Deferred | None of the four servers does it; no evidence. Re-evaluate when production metrics show live-edge slips without stalls |
+| C9 credential rotation | Adopted (R9.7) | Public certificate lifetimes are shrinking; a leaked secret must be replaceable without dropping streams; draining takes up to the longest stream (24–48 h). Works whether RTMPS terminates at the engine or at the L4 LB |
+| C11 closed captions | Deferred | Not a confirmed business need. SEI NAL units pass through unchanged, so encoder captions already reach players. Re-evaluate when playlists must declare `CLOSED-CAPTIONS` |
+| C12 timed metadata | Deferred | Target encoders do not send it; events can be aligned by the backend with `PROGRAM-DATE-TIME`, without the engine. Re-evaluate when an encoder must embed events |
+| C13 SCTE-35 | Deferred | Ad insertion belongs to the playlist server and an ad service; target encoders do not send SCTE-35. Re-evaluate when such an encoder is adopted |
+| C14 HTTP/2 to the Shield | Deferred | With Shield request coalescing, connections per engine stay small (about streams × Shield nodes per stream × 2); HTTP work is a small share of CPU in the P4 profile. A custom batch API would break per-URL caching. Re-evaluate when the Shield is designed and measured connection or HTTP CPU cost is significant |
 
 ## 12. Out of engine scope (private services)
 
@@ -253,3 +287,5 @@ Each phase is designed, implemented, reviewed and accepted before the next phase
 | P3 metadata-stream | R7, R8.2 (metadata auth), R9.6 (subscribable while draining), R3.4 / R4.5 / R5.4 in metadata | A minimal test playlist builder consumes only metadata and serves an LL-HLS playlist that hls.js plays. N/T use provisional defaults |
 | P4 observability-loadtest | R10 (including R10.4, R10.5); finalizes the N/T defaults | Load tools run reproducibly. A measurement report gives the N/T recommendation and per-hardware capacity |
 | P5 ops-hardening | R3.7–R3.9, R4.2 (PROXY source address), R5.1 (`INDEPENDENT-SEGMENTS`), R6.1 (`limit_exceeded`), R7.3 (frame rate, audio fields), R7.7, R7.8, R9.3 (`full`), R10.6, R10.7 | Automated tests show each limit rejecting or closing as specified, PROXY v1/v2 source addresses reaching the hook, heartbeats on an idle subscription, the new metadata fields and playlist tag with hls.js still playing, each new metric changing on its trigger, and the log level filter |
+| P6 ingest-compat | R3.10–R3.16 (R3.15 also in R7.3 metadata) | Automated tests feed each behavior (re-sent configs with old timestamps, small backward steps, large forward and backward jumps, a 32-bit wrap, HE-AAC / HE-AAC v2 configs and 960-sample frames, digest handshake, aggregate and AMF3 messages) and show no close, non-decreasing output timestamps, discontinuities where specified, and hls.js still playing (960-sample frames are checked by output sample durations and metadata, not playback). After implementation the user publishes from PRISM and Streamlabs on iOS |
+| P7 credential-reload | R9.7, R10.6 (reload metric) | Automated tests show, after SIGHUP: new TLS connections get the new certificate while existing connections stay open; old and new inbound secrets both accepted, then only the new one after the old is removed; both the admission hook and lifecycle event deliveries use the new secret; an invalid file keeps the old values; the reload metric changes |

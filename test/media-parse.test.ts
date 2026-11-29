@@ -53,11 +53,13 @@ describe("V10 media-level protocol errors", () => {
     expect(failing((s) => s.onAudio(0, Buffer.from([0xaf])))).toEqual(["malformed_tag"]);
     expect(failing((s) => s.onVideo(0, Buffer.from([0x17, 0x00, 0, 0, 0, 1, 0x64])))).toEqual(["malformed_tag"]);
   });
-  it("decreasing timestamp within a track", () => {
+  it("a decreasing timestamp within a track is no longer a protocol error (small step R3.12, jump R3.13)", () => {
     const frame = Buffer.from([0x27, 0x01, 0, 0, 0, 0, 0, 0, 1, 0x41]);
-    expect(failing((s) => { s.onVideo(100, frame); s.onVideo(99, frame); })).toEqual(["timestamp_decreasing"]);
+    expect(failing((s) => { s.onVideo(100, frame); s.onVideo(99, frame); })).toEqual([]);
+    expect(failing((s) => { s.onVideo(100000, frame); s.onVideo(99, frame); })).toEqual([]);
     const aac = Buffer.from([0xaf, 0x01, 0x21]);
-    expect(failing((s) => { s.onAudio(100, aac); s.onAudio(99, aac); })).toEqual(["timestamp_decreasing"]);
+    expect(failing((s) => { s.onAudio(100, aac); s.onAudio(99, aac); })).toEqual([]);
+    expect(failing((s) => { s.onAudio(100000, aac); s.onAudio(99, aac); })).toEqual([]);
     // equal timestamps and independent tracks are fine
     expect(failing((s) => { s.onVideo(100, frame); s.onVideo(100, frame); s.onAudio(50, aac); })).toEqual([]);
   });

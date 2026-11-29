@@ -1,4 +1,4 @@
-import { type AacConfig, channelCount } from "./aac.js";
+import { type AacConfig } from "./aac.js";
 import type { AvcConfig } from "./avc.js";
 
 export const VIDEO_TIMESCALE = 90000;
@@ -156,7 +156,7 @@ export function buildInit(video: AvcConfig, audio: AacConfig): Buffer {
     zeros(6),
     u16(1),
     zeros(8),
-    u16(channelCount(audio)),
+    u16(audio.channels),
     u16(16),
     u16(0),
     u16(0),

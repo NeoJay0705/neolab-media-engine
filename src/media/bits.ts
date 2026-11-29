@@ -5,6 +5,11 @@ export class BitReader {
   private pos = 0;
   constructor(private readonly buf: Buffer) {}
 
+  /** Number of unread bits. */
+  remaining(): number {
+    return this.buf.length * 8 - this.pos;
+  }
+
   bit(): number {
     const byte = this.pos >> 3;
     if (byte >= this.buf.length) throw new MediaError("malformed_tag");

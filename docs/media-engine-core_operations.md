@@ -57,7 +57,16 @@ Secrets live only in the config file; they are never logged. Use `config.example
 | `hook.maxConcurrent` | 100 | Admission hook calls in flight. A new publish is rejected before the hook (`rejected`, detail `hook_busy`) |
 | `rtmp.maxIngestBitrate` / `rtmp.ingestBitrateWindowSec` | 20000000 bit/s / 10 s | Average ingest bitrate of one connection over the window. The connection is closed with reason `limit_exceeded`. Raise it for 4K sources; `0` disables it |
 
-## 7. Alerts
+## 7. Ingest timestamps
+
+| Key | Default | Effect |
+|---|---|---|
+| `rtmp.timestampToleranceMs` | 100 (integer 0–1000) | A backward timestamp step up to this value is corrected (video moved forward by 1 ms keeping its presentation time, audio held); a larger one starts a discontinuity |
+| `rtmp.timestampJumpMs` | `min(5000, hls.maxSegmentDurationSec × 500)` | A forward step above this value starts a discontinuity (same init segment unless the codec configuration changed; `programDateTime` re-anchored). Must be greater than the tolerance and less than `hls.maxSegmentDurationSec × 1000` |
+
+The 32-bit RTMP timestamp wrap is continuous. Accepted encoder variants: digest handshake, aggregate messages, AMF3 commands with a leading 0 byte, HE-AAC / HE-AAC v2 signalling. Verified with test clients and FFmpeg; device testing covers iOS encoders only, Android encoders are untested.
+
+## 8. Alerts
 
 Every metric below maps to an action. No metric label carries a `connectionId` or `streamId`.
 
@@ -70,10 +79,10 @@ Every metric below maps to an action. No metric label carries a `connectionId` o
 | `engine_connections_closed_total{reason="protocol_error"\|"timeout"\|"limit_exceeded"}` | Spikes | Check encoders or the network |
 | `engine_http_responses_total{code=~"5.."}`, `{code="401"}` | Spikes (health endpoints are not counted) | 5xx: check load; 401: check the Shield / subscriber credentials |
 
-## 8. Logs
+## 9. Logs
 
 JSON lines on stdout. `log.level` (default `info`; `debug`, `info`, `warn`, `error`) sets the minimum level. Every close of a connection that has a `connectionId` logs one `connection closed` line with `connectionId`, `streamId`, `reason`, `detail`, `remoteAddress` and `durationMs` (`warn` for `protocol_error` and `limit_exceeded`). Closes before a `connectionId` exists and per-command RTMP logs are at `debug`.
 
-## 9. TLS
+## 10. TLS
 
 Certificates and keys are read once at start; an unreadable or invalid file stops the start (exit code 1). Replacing a certificate requires a restart (drain first).

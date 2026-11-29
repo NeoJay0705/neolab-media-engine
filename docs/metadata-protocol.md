@@ -82,7 +82,7 @@ closed:        { type, ver, connectionId }
 | `bitrate` | Bits per second of the complete segment (for `BANDWIDTH` / `AVERAGE-BANDWIDTH`) |
 | `frameRate` | Measured video frame rate of the complete segment, 3 decimals. **`0` means unknown** (too short to measure). For `FRAME-RATE`, use the maximum of the non-zero values seen |
 | `independent` | The part starts with a keyframe (`INDEPENDENT=YES`) |
-| `discontinuity` | The segment follows a codec or parameter change (`EXT-X-DISCONTINUITY`); it refers to a new `initVersion` |
+| `discontinuity` | The segment follows a codec or parameter change or a source timestamp jump (`EXT-X-DISCONTINUITY`). `initVersion` is new only when the codec configuration changed; after a timestamp jump alone it stays the same. After a timestamp jump `programDateTime` is re-anchored to wall-clock time. Write `EXT-X-MAP` at every discontinuity |
 | `hint` | The next part (`EXT-X-PRELOAD-HINT`); `null` when none. A `part` equal to the hint, and `closed`, clear it |
 | `ended` / `closed` | The connection ended; its playlist gets `EXT-X-ENDLIST` |
 

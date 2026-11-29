@@ -299,10 +299,15 @@ export class RtmpConnection {
         this.onCommand(msg);
         return;
       case MSG_COMMAND_AMF3:
-      case MSG_DATA_AMF3:
+        // D16: format byte 0 = the rest is an AMF0 command; full AMF3 values stay unsupported (R3.3).
+        if (p.length === 0 || p[0] !== 0) throw new ProtocolError("unsupported AMF3 command encoding");
+        this.onCommand({ ...msg, payload: p.subarray(1) });
+        return;
       case MSG_AGGREGATE:
-        throw new ProtocolError(`unsupported message type ${msg.type}`);
+        this.onAggregate(msg);
+        return;
       case MSG_DATA_AMF0:
+      case MSG_DATA_AMF3:
         return; // @setDataFrame onMetaData etc.: ignored
       case MSG_AUDIO:
       case MSG_VIDEO: {
@@ -324,6 +329,28 @@ export class RtmpConnection {
       }
       default:
         this.log.debug("message ignored", { connectionId: this.connectionId, type: msg.type });
+    }
+  }
+
+  /** D15: unpacks the FLV tags of an aggregate message and dispatches each as a message of the aggregate's stream. */
+  private onAggregate(msg: RtmpMessage): void {
+    const p = msg.payload;
+    let pos = 0;
+    let firstTs: number | undefined;
+    while (pos < p.length) {
+      if (this.closed) return;
+      if (p.length - pos < 11) throw new ProtocolError("truncated aggregate tag header");
+      const type = p[pos]!;
+      const size = (p[pos + 1]! << 16) | (p[pos + 2]! << 8) | p[pos + 3]!;
+      const subTs = (((p[pos + 7]! << 24) | (p[pos + 4]! << 16) | (p[pos + 5]! << 8) | p[pos + 6]!) >>> 0);
+      if (p.length - pos - 11 < size + 4) throw new ProtocolError("truncated aggregate tag");
+      if (type !== MSG_AUDIO && type !== MSG_VIDEO && type !== MSG_DATA_AMF0 && type !== MSG_DATA_AMF3) {
+        throw new ProtocolError(`unsupported aggregate sub-message type ${type}`);
+      }
+      firstTs ??= subTs;
+      const payload = Buffer.from(p.subarray(pos + 11, pos + 11 + size));
+      pos += 11 + size + 4; // header, data, previous tag size
+      this.dispatch({ csid: msg.csid, timestamp: (msg.timestamp + subTs - firstTs) >>> 0, type, streamId: msg.streamId, payload });
     }
   }
 

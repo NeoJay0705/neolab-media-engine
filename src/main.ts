@@ -48,7 +48,7 @@ async function run(config: Config): Promise<void> {
     logger,
     ...(metrics === undefined ? {} : { onIngestBytes: metrics.ingestBytes, onTcpRejected: metrics.tcpRejected, onAdmission: metrics.admission }),
     ...(tls.rtmps === undefined ? {} : { tls: tls.rtmps }),
-    sinkFactory: (info, ctl) => createMediaPipeline({ hls: config.hls, logger: logger.child({ connectionId: info.connectionId, streamId: info.streamId }), output: store.output(info.connectionId, info.streamId) }, ctl),
+    sinkFactory: (info, ctl) => createMediaPipeline({ hls: config.hls, timestampToleranceMs: config.rtmp.timestampToleranceMs, timestampJumpMs: config.rtmp.timestampJumpMs, logger: logger.child({ connectionId: info.connectionId, streamId: info.streamId }), output: store.output(info.connectionId, info.streamId) }, ctl),
     observer: {
       ready: (s) => events.ready(s),
       stalled: (s) => events.stalled(s),

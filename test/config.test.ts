@@ -48,6 +48,8 @@ describe("loadConfig", () => {
         maxIngestBitrate: 20000000,
         ingestBitrateWindowSec: 10,
         proxyProtocol: false,
+        timestampToleranceMs: 100,
+        timestampJumpMs: 5000,
       },
       hook: { url: "http://127.0.0.1:3000/hook", secret: "change-me", timeoutMs: 3000, maxConcurrent: 100 },
       http: { host: "0.0.0.0", port: 8080 },
@@ -324,5 +326,47 @@ describe("loadConfig", () => {
     it("rejects http.tls.proxyProtocol as an unknown key", () => {
       expect(problems({ ...base(), http: { tls: { certPath: "/c", keyPath: "/k", proxyProtocol: true } } })).toContain("http.tls.proxyProtocol: unknown key");
     });
+  });
+});
+
+describe("rtmp timestamp thresholds (P6 V1)", () => {
+  const cfg = (rtmp: object, hls: object = {}) => loadConfig(write({ ...base(), rtmp, hls }));
+  const bad = (rtmp: object, hls: object = {}) => problems({ ...base(), rtmp, hls });
+
+  it("V1 defaults: tolerance 100; jump = min(5000, maxSegmentDurationSec * 500)", () => {
+    expect(cfg({}).rtmp).toMatchObject({ timestampToleranceMs: 100, timestampJumpMs: 5000 });
+    expect(cfg({}, { maxSegmentDurationSec: 4 }).rtmp.timestampJumpMs).toBe(2000);
+    expect(cfg({}, { maxSegmentDurationSec: 12 }).rtmp.timestampJumpMs).toBe(5000);
+    expect(cfg({}, { maxSegmentDurationSec: 10 }).rtmp.timestampJumpMs).toBe(5000);
+    expect(cfg({}, { maxSegmentDurationSec: 30 }).rtmp.timestampJumpMs).toBe(5000);
+    expect(cfg({}, { maxSegmentDurationSec: 1, segmentTargetMs: 500, partTargetMs: 200 }).rtmp.timestampJumpMs).toBe(500);
+  });
+
+  it("V1 explicit values are kept", () => {
+    expect(cfg({ timestampToleranceMs: 0, timestampJumpMs: 1 }).rtmp).toMatchObject({ timestampToleranceMs: 0, timestampJumpMs: 1 });
+    expect(cfg({ timestampToleranceMs: 1000, timestampJumpMs: 1001 }).rtmp).toMatchObject({ timestampToleranceMs: 1000, timestampJumpMs: 1001 });
+    expect(cfg({ timestampJumpMs: 11999 }).rtmp.timestampJumpMs).toBe(11999);
+  });
+
+  it("V1 bounds: tolerance integer 0..1000, jump integer >= 1", () => {
+    for (const v of [-1, 1001, 1.5, "100"]) expect(bad({ timestampToleranceMs: v })).toContain("rtmp.timestampToleranceMs: must be an integer 0..1000");
+    for (const v of [0, -5, 1.5, "5000"]) expect(bad({ timestampJumpMs: v })).toContain("rtmp.timestampJumpMs: must be an integer >= 1");
+  });
+
+  it("V1 rejects jump <= tolerance (explicit and via the derived default)", () => {
+    expect(bad({ timestampToleranceMs: 200, timestampJumpMs: 200 })).toContain("rtmp.timestampJumpMs: must be > rtmp.timestampToleranceMs");
+    expect(bad({ timestampJumpMs: 100 })).toContain("rtmp.timestampJumpMs: must be > rtmp.timestampToleranceMs");
+    // derived default 500 (maxSegmentDurationSec 1) <= tolerance 600
+    expect(bad({ timestampToleranceMs: 600 }, { maxSegmentDurationSec: 1, segmentTargetMs: 500, partTargetMs: 200 })).toContain("rtmp.timestampJumpMs: must be > rtmp.timestampToleranceMs (default 500 <= 600)");
+  });
+
+  it("V1 rejects jump >= maxSegmentDurationSec * 1000", () => {
+    expect(bad({ timestampJumpMs: 12000 })).toContain("rtmp.timestampJumpMs: must be < hls.maxSegmentDurationSec * 1000");
+    expect(bad({ timestampJumpMs: 4000 }, { maxSegmentDurationSec: 4 })).toContain("rtmp.timestampJumpMs: must be < hls.maxSegmentDurationSec * 1000");
+    expect(cfg({ timestampJumpMs: 3999 }, { maxSegmentDurationSec: 4 }).rtmp.timestampJumpMs).toBe(3999);
+  });
+
+  it("V1 unknown keys in rtmp are still rejected", () => {
+    expect(bad({ timestampJump: 5 })).toContain("rtmp.timestampJump: unknown key");
   });
 });

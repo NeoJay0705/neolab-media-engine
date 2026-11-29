@@ -3,8 +3,6 @@ import type { AudioSample, VideoSample } from "./fmp4.js";
 
 /** Duration of a flushed video frame when no previous duration is known (1/30 s at 90 kHz). */
 export const DEFAULT_VIDEO_DURATION = 3000;
-/** AAC-LC frame length in samples. */
-export const AAC_FRAME_SAMPLES = 1024;
 /**
  * RTMP timestamps are integer ms, so frame gaps jitter by up to 1 ms (e.g. 16/17 ms at 60 fps). The part-length
  * prediction adds 1 ms (90 ticks) so that jitter can never push a part past PART-TARGET.
@@ -55,6 +53,7 @@ export class Cutter {
   private heldA: AudioSample | null = null;
   private lastVideoDuration = DEFAULT_VIDEO_DURATION;
   private audioRate = 48000;
+  private audioFrameSamples = 1024;
   private nextMsn = 0;
 
   constructor(
@@ -69,9 +68,10 @@ export class Cutter {
   }
 
   /** Starts a segment with a keyframe while none is open (stream start, or after a config change). */
-  begin(first: VideoSample, opts: { discontinuity: boolean; audioRate: number }): void {
+  begin(first: VideoSample, opts: { discontinuity: boolean; audioRate: number; audioFrameSamples: number }): void {
     if (this.seg) throw new Error("segment already open");
     this.audioRate = opts.audioRate;
+    this.audioFrameSamples = opts.audioFrameSamples;
     this.lastVideoDuration = DEFAULT_VIDEO_DURATION;
     this.heldA = null;
     this.startSegment(first, opts.discontinuity, []);
@@ -184,7 +184,7 @@ export class Cutter {
         this.heldV = null;
       }
       if (this.heldA) {
-        this.heldA.duration = AAC_FRAME_SAMPLES;
+        this.heldA.duration = this.audioFrameSamples;
         audio.push(this.heldA);
         this.heldA = null;
       }
@@ -195,7 +195,7 @@ export class Cutter {
       if (idx >= 0) {
         carry = audio.splice(idx);
       } else if (this.heldA && before(this.heldA)) {
-        this.heldA.duration = AAC_FRAME_SAMPLES;
+        this.heldA.duration = this.audioFrameSamples;
         audio.push(this.heldA);
         this.heldA = null;
       }
