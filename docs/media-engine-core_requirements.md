@@ -1,11 +1,11 @@
 # Media Engine Core — Requirements
 
-Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). P5 requirements (marked "(P5)") were confirmed by the user after P4 and revised after a read-only review (round 1). P6 and P7 requirements (marked "(P6)", "(P7)") are proposed after P5 from the §11.2 groups 4–7 evaluation (§11.3), revised after a read-only review (round 1) and confirmed by the user. Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
+Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). P5 requirements (marked "(P5)") were confirmed by the user after P4 and revised after a read-only review (round 1). P6 and P7 requirements (marked "(P6)", "(P7)") are proposed after P5 from the §11.2 groups 4–7 evaluation (§11.3), revised after a read-only review (round 1) and confirmed by the user. P9 requirements (marked "(P9)", D1 transcoding / ABR together with D2 E-RTMP) were defined with the user from the evaluation in §11.4 and confirmed by the user. Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
 Source: the user's private streaming-protocol survey and the requirement discussion. Survey proposals are not requirements unless listed here.
 
 ## 1. Goal and scope
 
-A public, open-source live media engine written in TypeScript on Node.js. It acts as the **Origin** only: it accepts encoder ingest, packages LL-HLS without transcoding, and exposes control, event and metadata interfaces to private services.
+A public, open-source live media engine written in TypeScript on Node.js. It acts as the **Origin** only: it accepts encoder ingest, packages LL-HLS with the source passed through (P9: plus lower renditions transcoded by an external FFmpeg process, R5.9–R5.15), and exposes control, event and metadata interfaces to private services.
 
 The following systems are private and outside this repository: backend, playlist server, Shield, CDN, service registry and autoscaler.
 
@@ -29,7 +29,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 
 ## 3. Ingest
 
-- R3.1 RTMP publish from OBS-compatible encoders. **Both** H.264 video and AAC audio are required, passed through without transcoding.
+- R3.1 RTMP publish from OBS-compatible encoders. **Both** H.264 video and AAC audio are required, passed through without transcoding. (P9) R3.17–R3.21 extend the accepted video and audio codecs; the source video is still passed through.
 - R3.2 RTMPS (TLS) is supported and enabled or disabled by configuration, with certificate paths from configuration.
 - R3.3 Unsupported codecs or malformed streams close the connection with reason `protocol_error`.
 - R3.4 Mid-stream encoder parameter changes (for example, resolution or codec config) produce a new init segment and a discontinuity point in the output and metadata. They must not corrupt the output.
@@ -51,6 +51,11 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 - R3.14 (P6) The 32-bit RTMP timestamp wraps around (RTMP serial-number arithmetic); the engine extends it to a continuous timeline instead of treating the wrap as a decrease.
 - R3.15 (P6) AAC: explicit SBR / PS signalling in the AudioSpecificConfig (HE-AAC, HE-AAC v2; both the hierarchical object types 5 / 29 and the backward-compatible sync extension) gives the matching codec string, output channel count and output sample rate in metadata (R7.3). The output audio timing uses the true access-unit duration: core samples per frame (1024 or 960, from `frameLengthFlag`) at the core sample rate, with a consistent fMP4 audio timescale.
 - R3.16 (P6) RTMP protocol coverage: the server answers both the simple and the digest-based (complex) handshake; unpacks aggregate messages (type 22) and dispatches their sub-messages (a malformed aggregate still closes with `protocol_error`); handles AMF3 command messages (type 17) as AMF0 commands after their leading format byte (full AMF3 value encoding stays unsupported, R3.3); and ignores AMF3 data messages (type 15) like AMF0 data.
+- R3.17 (P9) Enhanced RTMP (Veovera E-RTMP v2) video: H.264 (`avc1`), HEVC (`hvc1`) and AV1 (`av01`) in enhanced video packets; HEVC also as the legacy FLV codec id 12. Other video FourCCs (VP8, VP9, VVC) and unknown packet types close with `protocol_error`.
+- R3.18 (P9) Audio: AAC (legacy or `mp4a`) is passed through. Opus, FLAC and AC-3 (E-RTMP enhanced audio) are accepted and transcoded to AAC (R5.12). Other audio formats close with `protocol_error`.
+- R3.19 (P9) E-RTMP multitrack: each video track is one rendition sent by the encoder (encoder-side ABR); track 0 is the primary track. Only audio track 0 is used; other audio tracks are ignored without closing. A video track whose keyframes do not align with the primary track's is dropped from the output and logged; the stream continues.
+- R3.20 (P9) E-RTMP signalling: the client's `fourCcList` and `videoFourCcInfoMap` / `audioFourCcInfoMap` are accepted; the connect `_result` states the server's support (codec maps and `capsEx` with Multitrack and ModEx). ModEx packets (including `TimestampOffsetNano`) and video Metadata packets are parsed without closing. Reconnect Request is not offered.
+- R3.21 (P9) HDR video (PQ or HLG transfer) closes with `protocol_error` (HDR is deferred, D6).
 
 ## 4. Admission
 
@@ -59,8 +64,12 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 - R4.3 If the hook is unreachable, times out or returns an invalid response, the publish is denied (fail closed).
 - R4.4 Duplicate publish versus reconnect is decided by the backend. For that decision, the engine provides on request the state of any existing connection on that node, including its last media receive time. On the backend's instruction, the engine terminates the old connection by `connectionId`. The old connection may be on another engine node, so the backend must be able to query and terminate it there.
 - R4.5 Until it is terminated, an old connection writes only to its own connection-scoped output and metadata. It must never mix into, terminate or change a newer connection.
-- R4.6 The hook response reserves a transcoding field: a list of lower renditions requested by the business. In the MVP, a non-empty request denies the publish explicitly, with `closed` reason `rejected`; it must not be silently ignored.
+- R4.6 The hook response reserves a transcoding field: a list of lower renditions requested by the business. In the MVP, a non-empty request denies the publish explicitly, with `closed` reason `rejected`; it must not be silently ignored. (P9) Replaced: the field is executed (R5.9). Each entry gives the height, the video bitrate and a maximum frame rate; an empty list requests no server-side lower renditions.
 - R4.7 The repository ships an example hook service. It is used for tests, load tests and demos only.
+- R4.8 (P9) Transcoding capacity. The maximum transcoding work per node is configurable; its unit is chosen in design to match the measured bottleneck (concurrent encoder sessions on GeForce GPUs, throughput on data-center GPUs or CPU). Admission uses two decision points:
+  - T1, after the hook response: a non-empty rendition list reserves transcoding capacity; without free capacity the publish is denied with `closed` reason `rejected`. A publish without a rendition list is checked against R3.7 only.
+  - T2, when the codec configuration and resolution are known: if no transcoding is needed (multitrack input, every requested rendition filtered out, H.264 video and AAC audio), the reservation is released. If transcoding is needed without a reservation (non-H.264 video, R5.10; non-AAC audio, R5.12), free capacity is taken; without it the connection closes with `limit_exceeded`.
+  - A full transcoding capacity does not make readiness not-ready (R9.3); it is exposed in metrics (R10.6). When the GPU is unusable, the transcoding capacity counts as zero.
 
 ## 5. Playback output (to the Shield)
 
@@ -82,6 +91,13 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 - R5.6 HTTP output TLS is enabled or disabled by configuration.
 - R5.7 The engine also serves its own per-connection playlist, for standalone use and debugging.
 - R5.8 After a connection closes, its output stays readable for a configurable retention time and is then removed.
+- R5.9 (P9) Renditions: the source video is passed through as the top rendition (with multitrack input, each encoder track is passed through and no server-side lower renditions are produced). Server-side lower renditions come from the hook list (R4.6); entries whose height is not below the source height are dropped once the source resolution is known; output video is H.264; a rendition above the source is never produced.
+- R5.10 (P9) H.264 compatibility rendition: when no H.264 rendition at the top resolution exists (non-H.264 source video, or multitrack input whose tracks at the top resolution are not H.264), an H.264 rendition at the top resolution is added, with a configurable bitrate.
+- R5.11 (P9) Alignment: all renditions start segments on the same source keyframes (equal media timestamps and segment sequence numbers) and carry the same discontinuities (R3.4, R3.13), so that players can switch renditions (RFC 8216 §6.2.4). Parts are cut per rendition by the R5.1 rules. Each rendition has its own connection-scoped paths (R5.2); the engine's own playlist (R5.7) adds a multivariant playlist.
+- R5.12 (P9) Audio: one AAC audio track is shared by all renditions: the source AAC passed through, or the non-AAC source audio transcoded once to AAC.
+- R5.13 (P9) Latency: each part of a transcoded rendition is available at most 0.5 s (p95) after the source part with the same start time, at the configured transcoding capacity.
+- R5.14 (P9) Transcoder: an external FFmpeg process; FFmpeg is not shipped with the engine. The encoder is selected by configuration: GPU (NVIDIA NVDEC/NVENC) or CPU (libx264). When the GPU is configured but unusable at start, the start fails (exit code 1). There is no GPU-to-CPU fallback during a stream.
+- R5.15 (P9) Transcoder failure: the ingest connection and the source rendition continue. The transcoder is restarted with an increasing delay (cap configurable, default 30 s) and no retry limit, on the same timeline; the missing time of the affected renditions is reported as a gap in metadata and in the engine's own playlist (`EXT-X-GAP` / `GAP=YES`). If the restarted transcoder produces a different codec configuration, all renditions get a discontinuity at the same point. When the source audio is transcoded (R5.12), every rendition depends on the transcoder and has the gap.
 
 ## 6. Lifecycle events (engine → backend)
 
@@ -92,7 +108,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 | `node_up` | The engine started; includes its endpoints (playback output, metadata, control API) |
 | `ready` | Playable: audio and video codec config are received, the first keyframe has arrived and the first part is produced |
 | `stalled` / `recovered` | After `ready`, no media for the configured stall time (shorter than the no-media timeout in R3.5) / media resumes |
-| `closed` | Includes a reason: `unpublished` (encoder sent unpublish/deleteStream), `disconnected` (TCP closed or reset without unpublish), `timeout`, `terminated` (control API), `rejected` (hook denial, hook failure, R4.6, draining, or a R3.7 limit), `protocol_error`, `max_duration`, `shutdown` (drain wait expired), `limit_exceeded` (P5, R3.8) |
+| `closed` | Includes a reason: `unpublished` (encoder sent unpublish/deleteStream), `disconnected` (TCP closed or reset without unpublish), `timeout`, `terminated` (control API), `rejected` (hook denial, hook failure, R4.6, draining, or a R3.7 limit), `protocol_error`, `max_duration`, `shutdown` (drain wait expired), `limit_exceeded` (P5, R3.8; P9, R4.8 T2) |
 
 - R6.2 Events are pushed with retries through a bounded buffer. When the buffer overflows, the oldest events are dropped. The backend detects gaps through the sequence number and reconciles by listing connections (R8.1). There is no event replay endpoint.
 - R6.3 The engine reports facts only. Business states such as LIVE, INTERRUPTED and grace are derived by the backend.
@@ -114,6 +130,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - discontinuity markers
   - the oldest available sequence (sliding-window eviction)
   - an explicit connection-closed notification
+  - (P9) per rendition: rendition identity, codec string, resolution, bandwidth and frame rate, its own segment and part data, and gaps (R5.15); the shared audio information. This is an incompatible change: the protocol version becomes 2 (R7.8)
 - R7.4 Messages are batched. A batch is sent when it reaches N messages or waits T ms, whichever comes first. N and T are configurable; provisional defaults are finalized by load-test measurements (§10).
 - R7.5 Slow consumers: engine memory per subscription is bounded.
   - When the backlog exceeds a threshold, the engine stops queueing individual messages and only marks which streams are dirty. When the backlog drains, it sends each dirty stream's latest snapshot (the recent playlist window).
@@ -130,7 +147,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 
 ## 9. Restart, draining and resource limits
 
-- R9.1 Except for the per-connection safety caps (R3.8, R9.2), the engine never force-closes streams to save resources. The business maximum duration (for example, a 24 h default, with special identities negotiated separately) is enforced by the backend through the control API.
+- R9.1 Except for the per-connection safety caps (R3.8, R9.2) and the transcoding capacity at T2 (P9, R4.8), the engine never force-closes streams to save resources. The business maximum duration (for example, a 24 h default, with special identities negotiated separately) is enforced by the backend through the control API.
 - R9.2 Safety cap: the engine has a configurable maximum connection duration as a last line of defense when the backend is unreachable. The default is 48 h; when the cap is reached, the connection closes with reason `max_duration`.
 - R9.3 Draining: in this mode the engine rejects new publishes **before** calling the admission hook, while existing ingest and playback output continue.
   - Readiness and liveness are separate health endpoints. Readiness reports not-ready while draining, so the L4 LB stops assigning new publishes.
@@ -186,6 +203,10 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   | Closed connections that have a `connectionId` (matching R6.1 `closed`), by reason | Spikes of `protocol_error`, `timeout` or `limit_exceeded` → check encoders or the network |
   | HTTP responses on the media and control listeners by listener and status code, excluding health endpoints (hold timeouts included) | 5xx or 401 spikes → check load or Shield credentials |
   | (P7) Credential reloads by result (success, failure) | A failure → fix the configuration file and reload again |
+  | (P9) Transcoding capacity in use and its limit; admissions denied at T1 for transcoding capacity (closes at T2 are counted by the closed-reason metric) | Near or at the limit → scale out GPU nodes |
+  | (P9) Transcoder failures and restarts | Sustained failures → check the GPU, driver and FFmpeg on the node |
+
+- R10.8 (P9) The load-test tools also measure transcoding capacity and the R5.13 latency per hardware (GPU and CPU encoders), with the R10.5 stream specification and a configurable rendition list. The operations document covers the FFmpeg and GPU driver prerequisites, container GPU access (`NVIDIA_DRIVER_CAPABILITIES` including `video`), the cloud GPU instance mapping, and the HEVC patent-licensing note (a business decision, §11.4).
 
 - R10.7 (P5) Logs: the log level is configurable (default `info`). Per-RTMP-command logs are at `debug`. Every close of a connection that has a `connectionId` logs one line at `info` or above with `connectionId`, `streamId` (when known), reason, detail (when present, for example which limit was hit), source address and duration. Closes before a `connectionId` exists (idle, TCP connection limit, invalid PROXY header) log at most at `debug`. Every warning about a connection that has a `connectionId` carries it.
 
@@ -196,6 +217,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 - D3 SRT, WHIP.
 - D4 Recording and DVR.
 - D5 Stall detection by media timestamps advancing slower than wall-clock time.
+- (P9) D1 and D2 are adopted for P9 (§11.4); the items left out of P9 stay deferred: D6 HDR video (PQ/HLG passthrough and tone mapping for H.264 renditions); VP8, VP9 and VVC input; E-RTMP Reconnect Request; multiple audio tracks (for example languages); E-AC-3 and MP3 input; HEVC or AV1 output renditions; GPU-to-CPU fallback during a stream; lifecycle events for transcoder failures.
 
 ### 11.1 Post-MVP candidates (each needs evaluation)
 
@@ -260,6 +282,22 @@ Source: a read-only study of the code and issue trackers of OvenMediaEngine (beh
 | C13 SCTE-35 | Deferred | Ad insertion belongs to the playlist server and an ad service; target encoders do not send SCTE-35. Re-evaluate when such an encoder is adopted |
 | C14 HTTP/2 to the Shield | Deferred | With Shield request coalescing, connections per engine stay small (about streams × Shield nodes per stream × 2); HTTP work is a small share of CPU in the P4 profile. A custom batch API would break per-URL caching. Re-evaluate when the Shield is designed and measured connection or HTTP CPU cost is significant |
 
+### 11.4 Evaluation of D1 with D2 (P9)
+
+Source: read-only studies of the E-RTMP specification, encoders, open-source servers, platforms, players, NVIDIA and FFmpeg documentation, cloud offerings and transcoder-failure behavior, plus a measurement on the development machine (raw results were not committed). The same selection rule as §11.3 applies to E-RTMP features.
+
+| Item | Decision | Evidence and reason |
+|---|---|---|
+| Why together | D1 with D2 | Passing HEVC or AV1 through leaves players without that decoder with nothing to play; the H.264 renditions of D1 (R5.10) cover them. E-RTMP v2 multitrack is the encoder-side form of ABR |
+| Video FourCCs | H.264, HEVC, AV1 (R3.17) | OBS writes `avc1`, `hvc1`, `av01` (https://github.com/obsproject/obs-studio/blob/master/plugins/obs-outputs/flv-mux.c); Apple HLS allows H.264, HEVC, AV1 but not VP8/VP9 (https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices) |
+| Legacy HEVC codec id 12 | Adopted | Handled by SRS, Ant Media (PR #6586) and FFmpeg `flvdec` |
+| Opus, FLAC, AC-3 | Adopted, transcoded to AAC (R3.18) | Larix sends Opus and FLAC (https://softvelum.com/larix/); MediaMTX and Nimble accept them; browser support for passing them through is uneven, so AAC is produced for all players |
+| Multitrack | Adopted (R3.19) | OBS 30.2+ (custom servers need a JSON config override); Twitch Enhanced Broadcasting and Amazon IVS; IVS does not transcode multitrack input (https://docs.aws.amazon.com/ivs/latest/LowLatencyUserGuide/multitrack-video.html) |
+| Transcoder | External FFmpeg, GPU or CPU (R5.14) | Measured on an RTX 5060 Ti and an 8-core CPU, 1080p60 source to 720p60/480p30/360p30: GPU added latency p95 0.17–0.20 s with the NVDEC (`cuvid`) decoder, CPU about 0.11–0.14 s at low load. GeForce allows 8 concurrent NVENC sessions with driver 580 (2 streams), data-center GPUs are unrestricted; CPU about 1.9 cores per H.264 stream. Keyframes of all renditions matched the source |
+| Licensing | FFmpeg not shipped | The Ubuntu FFmpeg build is GPL; it is run as a separate program (GPL FAQ). HEVC encoding in cloud services may need a patent license (Access Advance); accepted as a business decision |
+| Transcoder failure | Restart, ingest continues (R5.15) | OvenMediaEngine, SRS, MediaMTX and Nimble keep the ingest and the source; SRS and MediaMTX restart without a retry limit; GPU-to-CPU fallback exists only at encoder open (Ant Media, Wowza) |
+| Cloud | Same engine, GPU instances | NVENC instances: AWS g4dn (T4), g6 (L4); GCP G2 (L4); Azure NCasT4_v3. Managed services (MediaLive, IVS, GCP Live Stream API) replace the whole pipeline and do not list LL-HLS output |
+
 ## 12. Out of engine scope (private services)
 
 - Viewer authorization: the playlist server and CDN token checks.
@@ -291,3 +329,4 @@ Each phase is designed, implemented, reviewed and accepted before the next phase
 | P6 ingest-compat | R3.10–R3.16 (R3.15 also in R7.3 metadata) | Automated tests feed each behavior (re-sent configs with old timestamps, small backward steps, large forward and backward jumps, a 32-bit wrap, HE-AAC / HE-AAC v2 configs and 960-sample frames, digest handshake, aggregate and AMF3 messages) and show no close, non-decreasing output timestamps, discontinuities where specified, and hls.js still playing (960-sample frames are checked by output sample durations and metadata, not playback). After implementation the user publishes from PRISM and Streamlabs on iOS |
 | P7 credential-reload | R9.7, R10.6 (reload metric) | Automated tests show, after SIGHUP: new TLS connections get the new certificate while existing connections stay open; old and new inbound secrets both accepted, then only the new one after the old is removed; both the admission hook and lifecycle event deliveries use the new secret; an invalid file keeps the old values; the reload metric changes |
 | P8 part-target | R5.1 (P8 part duration) | A unit test with variable frame gaps shows no part above `PART-TARGET` and no part below 85 % except the exempt ones; found by the iOS device test of P6 (a 501 ms part with a 500 ms target) |
+| P9 abr-ertmp | §1 (scope), R3.17–R3.21, R4.6 (P9), R4.8, R5.9–R5.15, R6.1 (`limit_exceeded` at T2), R7.3 (P9, protocol version 2), R9.1, R10.6 (P9), R10.8 | Automated tests feed E-RTMP HEVC, AV1, legacy id 12 HEVC, Opus/FLAC/AC-3 and multitrack input; hls.js plays the multivariant output; rendition keyframes and discontinuities align; T1/T2 admission and the transcoder restart with gaps behave as specified. Measured on the development machine: added latency within R5.13 and transcoding capacity for GPU and CPU. The design may split this phase |
