@@ -338,7 +338,7 @@ describe("V5: live playlist across a codec config change (pipeline -> store -> r
     const check = (what: string): void => {
       const st = store.get("c1");
       if (!st || st.ended) return;
-      const l = renderPlaylist(st.view()).split("\n").filter((x) => x !== "");
+      const l = renderPlaylist(st.primary.view()).split("\n").filter((x) => x !== "");
       const hints = l.filter((x) => x.startsWith("#EXT-X-PRELOAD-HINT"));
       expect(hints, `${what}: hints`).toHaveLength(1);
       expect(l.at(-1), what).toBe(hints[0]);
@@ -405,6 +405,6 @@ describe("V5: live playlist across a codec config change (pipeline -> store -> r
     expect(hinted.length).toBeGreaterThan(10);
     for (const h of hinted) expect(produced.has(`${h.msn}.${h.index}`), `hinted ${h.msn}.${h.index} produced`).toBe(true);
     // ended playlist: no hint
-    expect(renderPlaylist(store.get("c1")!.view())).not.toContain("PRELOAD-HINT");
+    expect(renderPlaylist(store.get("c1")!.primary.view())).not.toContain("PRELOAD-HINT");
   });
 });

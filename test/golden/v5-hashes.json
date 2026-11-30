@@ -1,0 +1,285 @@
+{
+ "$ffmpeg": [
+  "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers"
+ ],
+ "test/codec-config.test.ts::V2: HDR (transfer 16 PQ / 18 HLG) is rejected > Metadata packet: an AMF decode error is a MediaError (malformed_tag), not an internal error": [
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041"
+ ],
+ "test/codec-config.test.ts::V2: HDR (transfer 16 PQ / 18 HLG) is rejected > through the pipeline: the connection fails with hdr_unsupported (closes as protocol_error) before anything is published": [
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486",
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486",
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486",
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486",
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486",
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486",
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486",
+  "1ab6b29a25adf421bf4d3f78cd6ec962c5b71a8972633d6be47640839eda9486"
+ ],
+ "test/codec-config.test.ts::V2: fMP4 output for HEVC and AV1 (pipeline, init, ftyp, sample entries, ffprobe / ffmpeg) > av01: ftyp brands, av01 + av1C, codecs string, samples hold no temporal delimiter, ffprobe sees av1, decodes cleanly": [
+  "e8797046a9166c276100cfc53d12da6cd7334f662f85ad41803bb8807f3dc1a4"
+ ],
+ "test/codec-config.test.ts::V2: fMP4 output for HEVC and AV1 (pipeline, init, ftyp, sample entries, ffprobe / ffmpeg) > avc1 (unchanged): ftyp brands iso6 isom avc1 mp41, codecs string from the configuration": [
+  "5a6985c634e4b2403f786c2fcc49cdf85aeca4532364f59b65141881e20ab749"
+ ],
+ "test/codec-config.test.ts::V2: fMP4 output for HEVC and AV1 (pipeline, init, ftyp, sample entries, ffprobe / ffmpeg) > hvc1: ftyp brands, hvc1 + hvcC (the received record), codecs string, ffprobe sees hevc, decodes cleanly": [
+  "bb989182dff5420b2a0a0b8058529044a394cfe976ea19f7cca16995586aa549"
+ ],
+ "test/cutter.test.ts::cutter > 25 fps, 2 s GOP: part bounds, keyframe segmentation, hint == next part": [
+  "39d93fc1cba8f22d74fdd1d6c71ac9ad68c4edd6dcf87b7c462d0a50a94d6d9b"
+ ],
+ "test/cutter.test.ts::cutter > 29.97 fps, 2 s GOP: part bounds, keyframe segmentation, hint == next part": [
+  "5e9962668adf97ed4143415151ec915ee5ca09bdae8310032335826861289589"
+ ],
+ "test/cutter.test.ts::cutter > 30 fps, 2 s GOP: part bounds, keyframe segmentation, hint == next part": [
+  "7f6671faf304a08ba3e26304cf3a18b57edae7704ad4b133a6d0485353b9c53e"
+ ],
+ "test/cutter.test.ts::cutter > 60 fps, 2 s GOP: part bounds, keyframe segmentation, hint == next part": [
+  "b36517008cfa7015f07e03850849b682388bf993888e2ee02788f783df504f1f"
+ ],
+ "test/cutter.test.ts::cutter > V1: variable frame gaps (33/34 ms with 35-40 ms gaps): every part <= PART-TARGET, non-exempt parts >= 85 %, audio and hints consistent": [
+  "7d82ff9c2de50c3e2319daa454e82ccef39a39e8945aaf6271c30c5d5e9dcb68"
+ ],
+ "test/cutter.test.ts::cutter > V2a: a 100 ms gap after a non-independent part reached 410 ms: the part exceeds the target, is logged, no part < 85 %": [
+  "52af75033dc7d0150925705872d324b12b3661bdf6de58dcb46480dbd5058506"
+ ],
+ "test/cutter.test.ts::cutter > V2b: the same gap after an independent part that reached 410 ms: split at p.dts, no log, every part <= PART-TARGET": [
+  "14c4677b1104dec60dd6a72c092a84c10e5b99b12fb4b0271268a7974d6a6d72"
+ ],
+ "test/cutter.test.ts::cutter > a 0.8 s inter-frame gap yields one over-target part and a part_exceeds_target warning": [
+  "6812bd354bea5a968b9ca032282b0bc2882fd7230e9a6dc24ddf28450789a3b9"
+ ],
+ "test/cutter.test.ts::cutter > a congestion gap does not widen the keyframe tolerance: a keyframe 233 ms before the target after a 0.8 s gap does not close the segment": [
+  "abf61eca712e03ca6781724433908c165403a11898f2da51937545e28fbf0e8e",
+  "531f74e7e0061c81bb5f588377e2103a81891198b62db6c5ae995168d7cd3e4a"
+ ],
+ "test/cutter.test.ts::cutter > a flush right after the start reports the one frame (first == last DTS)": [
+  "07b7b20d970681a1ca2c70ca07c9af3ff5b8586b6f280160ebdcfeb76a333408"
+ ],
+ "test/cutter.test.ts::cutter > a keyframe more than half a frame below the segment target does not close the segment": [
+  "e7bb145067dec1d5843a3aadb4aac16c05325f245224ed0242917c7a79d01ce0"
+ ],
+ "test/cutter.test.ts::cutter > a keyframe within half a frame below the segment target (ms rounding) closes the segment": [
+  "db3a64264cbaeb658f06f26fcbaaf75e2c295d2638f24034a7cda0e37a3d5fa9"
+ ],
+ "test/cutter.test.ts::cutter > a part holds audio with DTS before the cut; audio arriving after the cut goes to the next part": [
+  "b8206098468b149279b3f6bb8fc07e4be3b905081e0dad798e0fdeb6714919f4"
+ ],
+ "test/cutter.test.ts::cutter > audioFrameSamples is the duration of the held audio sample at a non-final cut and at the final flush (R3.15)": [
+  "0f03cf60cd36b61bb49042646bbe88d7a48611b30a6988a071a17024499046ef",
+  "403fc5b60f4b79449a7064776653c26099d244fd0f4fbd243b5b33253d81c19c"
+ ],
+ "test/cutter.test.ts::cutter > no segment's rounded EXTINF exceeds TARGETDURATION, also at low fps: the last frame's duration counts": [
+  "8cbc7f182bd2bd0ebe9ed74fae846b3fcc7005180d7d35ae53863ec839f8a725"
+ ],
+ "test/cutter.test.ts::cutter > segmentEnd reports videoFrames and the real DTS of the segment's first and last video sample (P5 D4)": [
+  "f9035ab804b2d28fa323b322417377276356e5f4e0b63e5c4982eb13edaf812b"
+ ],
+ "test/cutter.test.ts::cutter > segment_too_long is reported as soon as the open segment plus the last frame duration passes the maximum, before any keyframe": [
+  "52170a198fda048b6a9fbc8cebdc3c3df14c19269651194f58433b69d61db78f"
+ ],
+ "test/ertmp-parse.test.ts::V1: controlled failures (every violation is a MediaError, closing as protocol_error through ctl.fail) > through the pipeline each of them calls ctl.fail exactly once (the connection closes as protocol_error)": [
+  "45792dcd81781e5d0db8dba302f100d50772834c3a2272bbb8be4bdbb25f90c4",
+  "45792dcd81781e5d0db8dba302f100d50772834c3a2272bbb8be4bdbb25f90c4",
+  "c867d4eb8e1ea28f125eb26ee9abcb5c072243af9e8830825a66c331b3a2fdab",
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041",
+  "93587ba147247b94be4e8a16d0b4714d51b7817bc1ade1d389967c57fbd80bbc",
+  "93587ba147247b94be4e8a16d0b4714d51b7817bc1ade1d389967c57fbd80bbc",
+  "93587ba147247b94be4e8a16d0b4714d51b7817bc1ade1d389967c57fbd80bbc",
+  "93587ba147247b94be4e8a16d0b4714d51b7817bc1ade1d389967c57fbd80bbc",
+  "93587ba147247b94be4e8a16d0b4714d51b7817bc1ade1d389967c57fbd80bbc",
+  "c867d4eb8e1ea28f125eb26ee9abcb5c072243af9e8830825a66c331b3a2fdab",
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041"
+ ],
+ "test/ertmp-parse.test.ts::V1: controlled failures (every violation is a MediaError, closing as protocol_error through ctl.fail) > through the pipeline the enhanced and legacy paths mix: enhanced hvc1 video + enhanced mp4a audio publish an HEVC stream": [
+  "49c9c3c2ee727ed8faba187c40ff2e2cc54be3fa3234a94fe159bc0f38889026"
+ ],
+ "test/golden-replay.test.ts::V5 replay: ingest-compat stream (wrap, step, config re-send, jump, restart) through the pipeline": [
+  "e76e8bd63129c39c4f400243ed52fe7596863ca00ec6b2b037077ebbf05972fc"
+ ],
+ "test/media-parse.test.ts::V10 media-level protocol errors > Enhanced-RTMP IsExHeader is parsed since P9a (design D1); a truncated hvc1 CodedFrames packet is malformed": [
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041"
+ ],
+ "test/media-parse.test.ts::V10 media-level protocol errors > a decreasing timestamp within a track is no longer a protocol error (small step R3.12, jump R3.13)": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ ],
+ "test/media-parse.test.ts::V10 media-level protocol errors > stops processing input after fail()": [
+  "45792dcd81781e5d0db8dba302f100d50772834c3a2272bbb8be4bdbb25f90c4"
+ ],
+ "test/media-parse.test.ts::V10 media-level protocol errors > truncated tags": [
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041",
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041",
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041",
+  "f58e303848f002fdf44d67a054604742581a603adb0de085587b8050a52fe041"
+ ],
+ "test/media-parse.test.ts::V10 media-level protocol errors > unsupported audio format": [
+  "93587ba147247b94be4e8a16d0b4714d51b7817bc1ade1d389967c57fbd80bbc"
+ ],
+ "test/media-parse.test.ts::V10 media-level protocol errors > unsupported video codec id": [
+  "45792dcd81781e5d0db8dba302f100d50772834c3a2272bbb8be4bdbb25f90c4"
+ ],
+ "test/media-pipeline.test.ts::V4: maximum segment duration > -g 600 at 30 fps fails with segment_too_long when the open segment plus one frame passes 12 s, before the 2nd keyframe": [
+  "289c246a456e8cddb1c0ef0b4f3bdc3069c1adeafac70e69b0945b2fc5d84779"
+ ],
+ "test/media-pipeline.test.ts::V4: maximum segment duration > accepts -g 250 at 30 fps with the default config": [
+  "d09413322f670c9571b5c61953ae5cce9d4d1930f435ead73c362f99dbcfa6b6"
+ ],
+ "test/media-pipeline.test.ts::V5: codec config change > a->b gives exactly one new init version and one discontinuity; both sides decode": [
+  "e72d2e1f0fc9cb94c5c235fac9a9e248797d7821fb9b9e8309ecb23a02192daf"
+ ],
+ "test/media-pipeline.test.ts::V5: codec config change > before ready, a changed config after the first keyframe restarts the first segment silently (msn 0, one init, no discontinuity)": [
+  "5cc4e4c0d04b18c23a7fe4fc1ea513b6c43983ffb0d7296a3e849a1221057996"
+ ],
+ "test/media-pipeline.test.ts::V5: codec config change > before ready, a changed config just replaces the stored one (no discontinuity, one init)": [
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640"
+ ],
+ "test/media-pipeline.test.ts::V5: codec config change > re-feeding a's identical config mid-stream changes nothing": [
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640",
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640"
+ ],
+ "test/media-pipeline.test.ts::V5: live playlist across a codec config change (pipeline -> store -> renderer) > every live playlist has exactly one PRELOAD-HINT and no segment tags without a following part; the hint is produced": [
+  "e72d2e1f0fc9cb94c5c235fac9a9e248797d7821fb9b9e8309ecb23a02192daf"
+ ],
+ "test/media-pipeline.test.ts::V8: pipeline init info > a codec config change passes the info of the new init": [
+  "e72d2e1f0fc9cb94c5c235fac9a9e248797d7821fb9b9e8309ecb23a02192daf"
+ ],
+ "test/media-pipeline.test.ts::V8: pipeline init info > the first init carries codecs and the SPS size": [
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640"
+ ],
+ "test/media-pipeline.test.ts::ffprobe / ffmpeg decodability (V1-style) > every segment decodes with init and the whole stream is emitted in order": [
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640"
+ ],
+ "test/media-pipeline.test.ts::ffprobe / ffmpeg decodability (V1-style) > init + one part and init + one full segment decode as h264 320x240 + aac": [
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640"
+ ],
+ "test/media-pipeline.test.ts::pipeline events > close after ready: final part, segmentEnd, end, and no trailing hint": [
+  "f37b8b4a168435795b2d1b1fc3e4fab5f6a392fbbeead8fd4ec68e7f9df62708"
+ ],
+ "test/media-pipeline.test.ts::pipeline events > close before ready emits only end": [
+  "2449a9dc154c19bfd0539a0ef4d97743fd0e0dda1b03e4d88e9ee45c632efae1",
+  "2449a9dc154c19bfd0539a0ef4d97743fd0e0dda1b03e4d88e9ee45c632efae1"
+ ],
+ "test/media-pipeline.test.ts::pipeline events > drops video before the first keyframe and audio before the first segment; needs both configs": [
+  "2449a9dc154c19bfd0539a0ef4d97743fd0e0dda1b03e4d88e9ee45c632efae1",
+  "2449a9dc154c19bfd0539a0ef4d97743fd0e0dda1b03e4d88e9ee45c632efae1"
+ ],
+ "test/media-pipeline.test.ts::pipeline events > emits init -> segmentStart -> part, ready right after the first part, hint after every non-final part": [
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640"
+ ],
+ "test/media-pipeline.test.ts::pipeline events > the same input produces byte-identical output (deterministic)": [
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640",
+  "c9746032dc335c72deb512b2a426bf3b54fa9775f5078429e0f0e561e48af640"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: a normal stream is unchanged > a stream with continuous timestamps never reports a discontinuity or a fail, and keeps its timestamps": [
+  "efe3fab21de3b21ca49533efa9e1f21aadb8356e60532ce4d73005a02ad270d0"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: configuration and ignored tags are not timestamp events (R3.11) > a CHANGED config re-sent with timestamp 0 follows R3.4 (new init + discontinuity) and does not disturb the timeline": [
+  "f5a82630e7398a5a6904177809ce01bed0fae414e1f1dedc34343781dc38762f"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: configuration and ignored tags are not timestamp events (R3.11) > also with timestamps above 2^31: the re-sent timestamp 0 neither wraps nor jumps": [
+  "fb2566b4a0de05fcb9e121c328e13974f376036ea5f7af6c68bd9a9d24bde0c0",
+  "fb2566b4a0de05fcb9e121c328e13974f376036ea5f7af6c68bd9a9d24bde0c0"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: configuration and ignored tags are not timestamp events (R3.11) > unchanged configs and ignored tags re-sent with timestamp 0: no new init, no new segment, output identical": [
+  "355d8ccc314564f81ca64e9fd6fb0906364c3977c12b7fe35429552d70024e33",
+  "355d8ccc314564f81ca64e9fd6fb0906364c3977c12b7fe35429552d70024e33"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: jump before ready (R3.13, D8) > a jump before ready, then a CHANGED video config before the next keyframe: the init built for the first segment reflects config B (R3.4), version 0, no discontinuity": [
+  "85ce26de7074edc0610996a4d22216ea54170a106bf7611c2abd64e821ca4839"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: jump before ready (R3.13, D8) > a jump before the first part: no discontinuity, one init, the first segment restarts at the next keyframe": [
+  "23c6e9c742aef8246b6aa6ca848bd3fbf5e34eb3166caa9c0b4bc40b552adc15"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: jump before ready (R3.13, D8) > an audio-only jump before ready is also silent": [
+  "5ebeabeaa0dd55fa20948cf8cda2fd0ddb90e23dda41d1f8e964ed5bd15ac86f"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: jump combined with configuration changes > a later config-change-only discontinuity does not re-anchor programDateTime": [
+  "d574285cdf107a18d907b3f79da97ab6e899aa23c53310866b7d63e338e621d2"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: jump combined with configuration changes > jump, then a changed config while pending: one discontinuity segment with the new initVersion and a re-anchored programDateTime": [
+  "2f43bc728c14c1e2883dc0fd06ede3fdd896743c8759aec5cc2a8977aff2c5dc"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: small backward video step keeps the PTS (R3.12) > a 16 ms backward step: trun DTS strictly increases, DTS + CTS stays the source PTS": [
+  "8e929c33a5d0cdf3a32eb47e5ee19001486d27f4a5159980d70bff69081668fc"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: small backward video step keeps the PTS (R3.12) > the thresholds come from PipelineDeps: -60 ms is beyond tolerance 40 (a jump), +1800 ms is beyond jump 1500": [
+  "c051d43de1af3b869b297e929dffa408631471701c4c92dc1373373931ad3e4b",
+  "91e4ebd79fe5e9a3268e8b449cfb1f41c76ea9090a6129d416d0b0f2e61164ea",
+  "c051d43de1af3b869b297e929dffa408631471701c4c92dc1373373931ad3e4b",
+  "54b88a48922b3a9b68a51fc4aa85d300499bc2644b56b62004742b0f9b9fbece"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > a second jump while the first is pending still gives one discontinuity segment": [
+  "bdc6509623800a629ff1f6eb549f0db3727e7ea8794f295884035b35d362d752"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > audio-only jump (video keeps its clock): no discontinuity from the video side, one jump, still aligned": [
+  "e5432a353ec164d6aa7e0c9e1a16889e58fe5b25df5e814e08307c66f2de5f19"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > both tracks jump back to 0, video first, old-clock audio interleaved: one discontinuity, output never decreases": [
+  "403de576f45762f5048cda8b96380865672f2e07b3175babb73e9f5782fe2a03"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > both tracks jump, audio first: one discontinuity, aligned": [
+  "8b8de66696507fcf70faf6065d5fc4edb7b7d2fff65b9bcd2118b3000b0dc345"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > both tracks jump, video first, with old-clock audio frames interleaved: one discontinuity, aligned": [
+  "403de576f45762f5048cda8b96380865672f2e07b3175babb73e9f5782fe2a03"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > jump on a non-keyframe: waits for the next keyframe of the new range; frames in between are dropped": [
+  "1c38aa30078a362a56beabe82da609dae39bb0161030b48a5999c84eb7541df2"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > jump on the keyframe: exactly one discontinuity segment, same initVersion, programDateTime = fake now, the keyframe starts it": [
+  "8c744d95dcb62a68bae8e29ae8b15e2ca81df16dc9caa35ea3fee019e5165694"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > stale-audio drop: with audio 100 ms behind video, the first segment after the jump has no audio more than one frame before its start": [
+  "a6c5f07e0028be119413238a036cb23f27fc967891223bf5fcfe61f381793db8"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: timestamp jump after ready (R3.13) > video-only jump (audio keeps its clock): audio is present in part 0 of the new segment, aligned within one audio frame": [
+  "f3adf287017e173a8324682da7f0556412bea37240880b34874241513a8bf742"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: waiting for the first keyframe after a discontinuity is bounded (D9, R5.1) > after a config change: segment_too_long as well": [
+  "8b9a99044596420176c19ce72c642bd9b00e6571a65030d838db9c82da56cb94"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: waiting for the first keyframe after a discontinuity is bounded (D9, R5.1) > after a jump: segment_too_long once a video frame is more than 4 s after the last flushed frame": [
+  "8b9a99044596420176c19ce72c642bd9b00e6571a65030d838db9c82da56cb94"
+ ],
+ "test/media-timeline-pipeline.test.ts::V3: waiting for the first keyframe after a discontinuity is bounded (D9, R5.1) > the bound is exact: 4000 ms after the last flushed video frame is the limit": [
+  "ad6503afb535023c45c7be9509fdab979f09c174969f37303d6becc1c8db803d",
+  "8b9a99044596420176c19ce72c642bd9b00e6571a65030d838db9c82da56cb94"
+ ],
+ "test/media-timing.test.ts::V4: AAC frame length and HE-AAC metadata in the pipeline (R3.15) > 960-sample config: audio sample durations are 960 ticks at non-final part cuts and at the final flush": [
+  "9f5a56a3f74e9a710864f3410791085f5b21852565784bd68998bcefe0a1e22d"
+ ],
+ "test/media-timing.test.ts::V4: AAC frame length and HE-AAC metadata in the pipeline (R3.15) > 960-sample config: the 'RTMP clock moved forward by more than one frame' rule uses 960": [
+  "845b14eb5171cd011f01796349f5942a5939b63a7567d1cd7f9b8926e34e6580"
+ ],
+ "test/media-timing.test.ts::V4: AAC frame length and HE-AAC metadata in the pipeline (R3.15) > AAC-LC 44.1 kHz stays mp4a.40.2 with the core rate in InitInfo": [
+  "e56d5f9043dfc71833c472bd47f495913cef02cf883359cc5dd46428b8415638"
+ ],
+ "test/media-timing.test.ts::V4: AAC frame length and HE-AAC metadata in the pipeline (R3.15) > InitInfo carries the output sample rate and channels: HE-AAC v2 (core 24 kHz) -> 48000 Hz, 2 channels, mp4a.40.29": [
+  "8cc565fe11b2edc955ce2e4c07d91761cb2cc905ae4d260bb72fb93f4005e919"
+ ],
+ "test/media-timing.test.ts::audio DTS resync (RTMP clock vs AAC frame grid) > an RTMP audio timestamp jump of more than one frame moves DTS forward; slight backward drift never moves it back": [
+  "53ed5d3be22348b3cdffeb7980cfa41c8fbe7d88c5634be82ef2f775641c05c2"
+ ],
+ "test/media-timing.test.ts::signed composition time > an FFmpeg clip with B-frames (-bf 2) goes through the pipeline; init + segment decode cleanly": [
+  "270d1f867f4fb9eaf198653010ccebc0c5528f1709d476cc40f3fd37efc55472"
+ ],
+ "test/p5-output.test.ts::V8: frameRate from FFmpeg inputs > a short segment flushed at close (span < 1 s) reports frameRate 0": [
+  "56637965a37ccb4beab0301fe0d0ef609b3a550285686fc06d8f97be9866c963",
+  "32b6e019b4d84d8566e01839848eb80100bbf718f5aa2886913ec5deef9c60e0"
+ ],
+ "test/p5-output.test.ts::V8: frameRate from FFmpeg inputs > fps30: segment_end.frameRate and complete snapshot segments are within 0.1 % of 30.000": [
+  "56637965a37ccb4beab0301fe0d0ef609b3a550285686fc06d8f97be9866c963",
+  "3f4bce08e9f0101e2714b6ba8a2a6029aa1432d4a78b64d9b9d6ffd4b6ef9f36"
+ ],
+ "test/p5-output.test.ts::V8: frameRate from FFmpeg inputs > fps5994: segment_end.frameRate and complete snapshot segments are within 0.1 % of 59.940": [
+  "56637965a37ccb4beab0301fe0d0ef609b3a550285686fc06d8f97be9866c963",
+  "8fb247e970388fb37949964138cee28c379f0e1f9beb3e6e00094c3900891ac1"
+ ],
+ "test/p5-output.test.ts::V8: init / stream audio fields from an FFmpeg input > stream.inits[] and the incremental init (after a config change) carry channels and sampleRate; the reducer keeps them": [
+  "56637965a37ccb4beab0301fe0d0ef609b3a550285686fc06d8f97be9866c963",
+  "921a9a0b024518c5117b486b61ea677452603089b70142f2ed069a8fadc47df1"
+ ]
+}

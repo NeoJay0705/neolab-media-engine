@@ -23,6 +23,8 @@ export interface CutterPart {
   independent: boolean;
   video: VideoSample[];
   audio: AudioSample[];
+  /** Set (true) only on a gap part (P9 D13): no samples. */
+  gap?: boolean;
 }
 
 export interface CutterOutput {
@@ -34,7 +36,13 @@ export interface CutterOutput {
    * `videoFrames` video samples were emitted in the segment; `firstVideoDts` / `lastVideoDts` are the real DTS (ticks)
    * of the first and last of them (both 0 when there were none).
    */
-  segmentEnd(s: { msn: number; durationTicks: number; videoFrames: number; firstVideoDts: number; lastVideoDts: number }): void;
+  segmentEnd(s: { msn: number; durationTicks: number; videoFrames: number; firstVideoDts: number; lastVideoDts: number; gap?: true }): void;
+}
+
+/** A segment boundary decided by the scheduler: the keyframe passed to `pushVideo` starts segment `msn`. */
+export interface Boundary {
+  msn: number;
+  discontinuity: boolean;
 }
 
 interface OpenPart {
@@ -45,16 +53,34 @@ interface OpenPart {
   audio: AudioSample[];
 }
 
-/** Part / segment cutter (design §6.1). Decisions are taken when a video frame arrives. */
+interface OpenSegment {
+  msn: number;
+  startDts: number;
+  durationTicks: number;
+  videoFrames: number;
+  firstVideoDts: number;
+  lastVideoDts: number;
+  /** DTS (ticks) where everything emitted so far in the segment ends (video samples and gap parts). */
+  endDts: number;
+  /** Index of the next part. */
+  nextIndex: number;
+  /** A gap part was emitted: a gap segment (P9 D13). */
+  gap: boolean;
+}
+
+/**
+ * Part cutter (P1 design §6.1, P8 part rules) in follow mode (P9 D8): segment starts and ends come from the scheduler's
+ * commands (via the rendition); the cutter cuts parts, carries audio, and emits parts, hints and segment events. A part
+ * is cut when a video frame arrives; the previous frame is held until the next one gives its duration.
+ */
 export class Cutter {
-  private seg: { msn: number; startDts: number; durationTicks: number; videoFrames: number; firstVideoDts: number; lastVideoDts: number } | null = null;
+  private seg: OpenSegment | null = null;
   private part: OpenPart | null = null;
   private heldV: VideoSample | null = null;
   private heldA: AudioSample | null = null;
   private lastVideoDuration = DEFAULT_VIDEO_DURATION;
   private audioRate = 48000;
   private audioFrameSamples = 1024;
-  private nextMsn = 0;
 
   constructor(
     private readonly cfg: CutterConfig,
@@ -67,37 +93,65 @@ export class Cutter {
     return this.seg !== null;
   }
 
-  /** Starts a segment with a keyframe while none is open (stream start, or after a config change). */
-  begin(first: VideoSample, opts: { discontinuity: boolean; audioRate: number; audioFrameSamples: number }): void {
+  /** The DTS (ticks) where the open segment's emitted content ends; 0 when no segment is open. */
+  get segmentEndDts(): number {
+    return this.seg?.endDts ?? 0;
+  }
+
+  /**
+   * Starts segment `msn` with a keyframe while none is open (stream start, after a discontinuity, or recovery).
+   * `hint`: also announce part 0 of the segment (a follower resuming after gap parts).
+   */
+  begin(first: VideoSample, opts: { msn: number; discontinuity: boolean; audioRate: number; audioFrameSamples: number; hint?: boolean }): void {
     if (this.seg) throw new Error("segment already open");
     this.audioRate = opts.audioRate;
     this.audioFrameSamples = opts.audioFrameSamples;
     this.lastVideoDuration = DEFAULT_VIDEO_DURATION;
     this.heldA = null;
-    this.startSegment(first, opts.discontinuity, []);
+    this.startSegment(first, opts.msn, opts.discontinuity, []);
+    if (opts.hint) this.out.hint({ msn: opts.msn, index: 0 });
   }
 
-  /** Returns "segment_too_long" when the open segment would exceed the maximum duration. */
-  pushVideo(f: VideoSample): "segment_too_long" | undefined {
+  /** Starts a gap segment (no media): its parts are added with `gapPart`. */
+  beginGap(opts: { msn: number; startDts: number; discontinuity: boolean }): void {
+    if (this.seg) throw new Error("segment already open");
+    this.heldV = null;
+    this.heldA = null;
+    this.part = null;
+    this.seg = { msn: opts.msn, startDts: opts.startDts, durationTicks: 0, videoFrames: 0, firstVideoDts: 0, lastVideoDts: 0, endDts: opts.startDts, nextIndex: 0, gap: false };
+    this.out.segmentStart({ msn: opts.msn, startDts: opts.startDts, discontinuity: opts.discontinuity });
+  }
+
+  /** Emits a gap part of `durationTicks` into the open segment (no part may be open: see `suspend`). No hint. */
+  gapPart(durationTicks: number): void {
+    const seg = this.seg;
+    if (!seg || this.part) throw new Error("no gap segment open");
+    seg.durationTicks += durationTicks;
+    seg.endDts += durationTicks;
+    seg.gap = true;
+    this.out.part({ msn: seg.msn, index: seg.nextIndex++, durationTicks, independent: false, video: [], audio: [], gap: true });
+  }
+
+  /** Closes the open part (flushing buffered samples) but keeps the segment open for gap parts. No hint. */
+  suspend(): void {
+    if (!this.seg || !this.part) return;
+    this.closePart(0, true);
+    this.part = null;
+  }
+
+  /**
+   * Adds the next video frame. With `boundary`, `f` is a keyframe that ends the open segment and starts segment
+   * `boundary.msn` (the scheduler decided it).
+   */
+  pushVideo(f: VideoSample, boundary?: Boundary): void {
     const seg = this.seg;
     let part = this.part;
     const p = this.heldV;
-    if (!seg || !part || !p) return undefined;
-    const sinceSegment = f.dts - seg.startDts;
+    if (!seg || !part || !p) return;
     // Only a normal inter-frame gap is a frame duration; a congestion gap (> PART-TARGET) or a zero gap must neither
-    // widen the keyframe tolerance below nor the flush duration of the held frame.
+    // widen the flush duration of the held frame nor the part-length prediction.
     const gap = f.dts - p.dts;
     const frameDuration = gap > 0 && gap <= this.cfg.partTargetTicks ? gap : this.lastVideoDuration;
-
-    // RTMP timestamps are integer ms: a keyframe at 1999 ms must still close a 2000 ms segment, so the target is
-    // relaxed by half of the last video frame duration.
-    const closing = f.keyframe && sinceSegment >= this.cfg.segmentTargetTicks - frameDuration / 2;
-    // A closing frame ends the segment at f.dts. Any other frame may be the last one (flush on close / config change),
-    // which would end the segment at f.dts + its duration: that must not exceed the maximum either (EXTINF, rounded,
-    // must be <= TARGETDURATION).
-    if (sinceSegment > this.cfg.maxSegmentTicks || (!closing && sinceSegment + frameDuration > this.cfg.maxSegmentTicks)) {
-      return "segment_too_long";
-    }
 
     // Variable frame gaps: the prediction made when p arrived assumed a smaller p -> f gap. If adding p would end the
     // part past PART-TARGET, close the part before p instead (when it then still lasts 85 % of PART-TARGET, or is
@@ -116,12 +170,11 @@ export class Cutter {
     part.video.push(p);
     this.heldV = null;
 
-    if (closing) {
+    if (boundary) {
       const carry = this.closePart(f.dts, false);
-      const msn = seg.msn;
       this.endSegment();
-      this.startSegment(f, false, carry);
-      this.out.hint({ msn: msn + 1, index: 0 });
+      this.startSegment(f, boundary.msn, boundary.discontinuity, carry);
+      this.out.hint({ msn: boundary.msn, index: 0 });
     } else if (f.dts + this.lastVideoDuration + JITTER_MARGIN_TICKS - part.startDts > this.cfg.partTargetTicks) {
       const carry = this.closePart(f.dts, false);
       const index = part.index + 1;
@@ -131,7 +184,6 @@ export class Cutter {
     } else {
       this.heldV = f;
     }
-    return undefined;
   }
 
   pushAudio(a: AudioSample): void {
@@ -151,23 +203,21 @@ export class Cutter {
   flush(opts: { hintNext?: boolean } = {}): void {
     if (!this.seg) return;
     const msn = this.seg.msn;
-    this.closePart(0, true);
+    if (this.part) this.closePart(0, true);
     this.endSegment();
     if (opts.hintNext) this.out.hint({ msn: msn + 1, index: 0 });
   }
 
   /** Discards the open segment without emitting anything (nothing of it was published). */
   reset(): void {
-    if (this.seg) this.nextMsn = this.seg.msn;
     this.seg = null;
     this.part = null;
     this.heldV = null;
     this.heldA = null;
   }
 
-  private startSegment(f: VideoSample, discontinuity: boolean, carryAudio: AudioSample[]): void {
-    const msn = this.nextMsn++;
-    this.seg = { msn, startDts: f.dts, durationTicks: 0, videoFrames: 0, firstVideoDts: 0, lastVideoDts: 0 };
+  private startSegment(f: VideoSample, msn: number, discontinuity: boolean, carryAudio: AudioSample[]): void {
+    this.seg = { msn, startDts: f.dts, durationTicks: 0, videoFrames: 0, firstVideoDts: 0, lastVideoDts: 0, endDts: f.dts, nextIndex: 0, gap: false };
     this.out.segmentStart({ msn, startDts: f.dts, discontinuity });
     this.part = { index: 0, startDts: f.dts, independent: f.keyframe, video: [], audio: carryAudio };
     this.heldV = f;
@@ -177,7 +227,14 @@ export class Cutter {
     const seg = this.seg!;
     this.seg = null;
     this.part = null;
-    this.out.segmentEnd({ msn: seg.msn, durationTicks: seg.durationTicks, videoFrames: seg.videoFrames, firstVideoDts: seg.firstVideoDts, lastVideoDts: seg.lastVideoDts });
+    this.out.segmentEnd({
+      msn: seg.msn,
+      durationTicks: seg.durationTicks,
+      videoFrames: seg.videoFrames,
+      firstVideoDts: seg.firstVideoDts,
+      lastVideoDts: seg.lastVideoDts,
+      ...(seg.gap ? { gap: true as const } : {}),
+    });
   }
 
   /**
@@ -217,8 +274,11 @@ export class Cutter {
     if (part.video.length > 0) {
       if (seg.videoFrames === 0) seg.firstVideoDts = part.video[0]!.dts;
       seg.videoFrames += part.video.length;
-      seg.lastVideoDts = part.video[part.video.length - 1]!.dts;
+      const last = part.video[part.video.length - 1]!;
+      seg.lastVideoDts = last.dts;
+      seg.endDts = last.dts + last.duration;
     }
+    seg.nextIndex = part.index + 1;
     if (durationTicks > this.cfg.partTargetTicks) {
       this.logger.warn("part_exceeds_target", {
         msn: seg.msn,

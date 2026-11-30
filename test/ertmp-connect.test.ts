@@ -32,7 +32,7 @@ describe("V1: connect with E-RTMP capabilities", () => {
     expect(caps(result)).toMatchObject({
       fmsVer: "FMS/3,0,1,123",
       capabilities: 31,
-      capsEx: 4, // ModEx only (Multitrack follows in P9b)
+      capsEx: 6, // ModEx (4) + Multitrack (2)
       videoFourCcInfoMap: { avc1: 4, hvc1: 4, av01: 4 }, // CanForward
       audioFourCcInfoMap: { mp4a: 4 },
     });

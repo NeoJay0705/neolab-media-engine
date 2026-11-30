@@ -131,11 +131,11 @@ it("V6: the engine process accepts a digest-handshake, AMF3, aggregate publish w
   // Metadata: one init (version 0) with mp4a.40.5; every discontinuity ever announced = 2, all on init version 0.
   await sub.waitFor(() => sub.ofType("segment_start").length >= 18, 5000, "segment_start messages");
   const streamMsg = sub.ofType("stream").find((m) => m["connectionId"] === cid);
-  const inits = [...(streamMsg === undefined ? [] : (streamMsg["inits"] as Array<Record<string, unknown>>)), ...sub.ofType("init").filter((m) => m["connectionId"] === cid)];
+  const inits = [...(streamMsg === undefined ? [] : (((streamMsg["renditions"] as Array<Record<string, unknown>>)[0]!)["inits"] as Array<Record<string, unknown>>)), ...sub.ofType("init").filter((m) => m["connectionId"] === cid)];
   expect(inits.map((i) => i["version"])).toEqual([0]);
   expect(inits[0]!["codecs"]).toMatch(/,mp4a\.40\.5$/);
   expect(inits[0]).toMatchObject({ channels: 2, sampleRate: 48000 });
-  const starts = [...sub.ofType("segment_start"), ...(streamMsg === undefined ? [] : (streamMsg["segments"] as Array<Record<string, unknown>>))].filter((m) => m["connectionId"] === undefined || m["connectionId"] === cid);
+  const starts = [...sub.ofType("segment_start"), ...(streamMsg === undefined ? [] : (((streamMsg["renditions"] as Array<Record<string, unknown>>)[0]!)["segments"] as Array<Record<string, unknown>>))].filter((m) => m["connectionId"] === undefined || m["connectionId"] === cid);
   expect(starts.filter((m) => m["discontinuity"] === true)).toHaveLength(2);
   expect(new Set(starts.map((m) => m["initVersion"]))).toEqual(new Set([0]));
   expect(sub.error).toBeUndefined();

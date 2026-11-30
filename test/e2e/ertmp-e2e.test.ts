@@ -54,7 +54,7 @@ async function init(env: Env, cid: string): Promise<Record<string, unknown>> {
   const sub = await Subscriber.open(env.node.control, { streamIds: ["stream-p2"] }, { token: METADATA_SECRET });
   await sub.waitFor(() => sub.snapshotEnded(), 5000, "snapshot_end");
   const streamMsg = sub.ofType("stream").find((m) => m["connectionId"] === cid);
-  const inits = [...(streamMsg === undefined ? [] : (streamMsg["inits"] as Array<Record<string, unknown>>)), ...sub.ofType("init").filter((m) => m["connectionId"] === cid)];
+  const inits = [...(streamMsg === undefined ? [] : (((streamMsg["renditions"] as Array<Record<string, unknown>>)[0]!)["inits"] as Array<Record<string, unknown>>)), ...sub.ofType("init").filter((m) => m["connectionId"] === cid)];
   expect(inits.length).toBeGreaterThanOrEqual(1);
   return inits[0]!;
 }

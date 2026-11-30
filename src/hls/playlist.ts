@@ -1,4 +1,4 @@
-import type { PlaylistView, SegmentRec } from "./store.js";
+import { segmentHasGap, type MasterEntry, type PlaylistView, type SegmentRec } from "./store.js";
 
 /*
  * Media playlist rendering. Spec: Apple HLS draft-pantos-hls-rfc8216bis-22 ("HLS spec"), checked 2026-05.
@@ -15,6 +15,8 @@ import type { PlaylistView, SegmentRec } from "./store.js";
  * EXT-X-PART tags SHOULD be removed once more than 3 Target Durations from the end of the playlist (§6.2.2): a
  *   segment lists its parts while the media after it, up to the end of the playlist, is at most 3 x TARGETDURATION.
  * A playlist with EXT-X-ENDLIST MUST NOT contain EXT-X-PRELOAD-HINT (§4.4.5.3).
+ * Gaps (P9 D13, §6.2.1): a part without media is `GAP=YES`; a segment with any such part is a gap segment and has
+ *   `#EXT-X-GAP` immediately before its EXTINF.
  */
 
 export const EXT_X_VERSION = 6;
@@ -60,10 +62,11 @@ export function renderPlaylist(v: PlaylistView): string {
     if (!prev || s.discontinuity) out.push(`#EXT-X-PROGRAM-DATE-TIME:${new Date(s.programDateTime).toISOString()}`);
     if (listParts[i]) {
       for (const p of s.parts) {
-        out.push(`#EXT-X-PART:DURATION=${num(p.durationSec)},URI="${partUri(s.msn, p.index)}"${p.independent ? ",INDEPENDENT=YES" : ""}`);
+        out.push(`#EXT-X-PART:DURATION=${num(p.durationSec)},URI="${partUri(s.msn, p.index)}"${p.independent ? ",INDEPENDENT=YES" : ""}${p.gap ? ",GAP=YES" : ""}`);
       }
     }
     if (s.complete) {
+      if (segmentHasGap(s)) out.push("#EXT-X-GAP");
       out.push(`#EXTINF:${num(s.durationSec)},`);
       out.push(segmentUri(s.msn));
     }
@@ -71,5 +74,18 @@ export function renderPlaylist(v: PlaylistView): string {
 
   if (v.ended) out.push("#EXT-X-ENDLIST");
   else if (v.hint) out.push(`#EXT-X-PRELOAD-HINT:TYPE=PART,URI="${partUri(v.hint.msn, v.hint.index)}"`);
+  return out.join("\n") + "\n";
+}
+
+/**
+ * The multivariant playlist of a connection (P9 D12): one variant per entry, URIs `uriPrefix` + the rendition's
+ * directory + `llhls.m3u8` (relative to the master playlist when the prefix is empty).
+ */
+export function renderMaster(entries: readonly MasterEntry[], uriPrefix = ""): string {
+  const out: string[] = ["#EXTM3U", `#EXT-X-VERSION:${EXT_X_VERSION}`, "#EXT-X-INDEPENDENT-SEGMENTS"];
+  for (const e of entries) {
+    out.push(`#EXT-X-STREAM-INF:BANDWIDTH=${e.bandwidth},CODECS="${e.codecs}",RESOLUTION=${e.width}x${e.height}${e.frameRate > 0 ? `,FRAME-RATE=${e.frameRate.toFixed(3)}` : ""}`);
+    out.push(`${uriPrefix}${e.dir}llhls.m3u8`);
+  }
   return out.join("\n") + "\n";
 }

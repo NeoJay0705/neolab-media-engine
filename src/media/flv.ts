@@ -121,11 +121,52 @@ function parseVideoMetadata(body: Buffer): VideoTag {
   return { kind: "ignore" };
 }
 
-function parseEnhancedVideoTag(body: Buffer, current: VideoContext | undefined): VideoTag {
+/** The enhanced video header after any ModEx packets: frame type, packet type and the position of what follows. */
+function enhancedVideoHeader(body: Buffer): { frameType: number; packetType: number; pos: number } {
   const frameType = (body[0]! >> 4) & 7;
   let packetType = body[0]! & 0x0f;
   let pos = 1;
   if (packetType === PT_MODEX) ({ packetType, pos } = skipModEx(body, pos));
+  return { frameType, packetType, pos };
+}
+
+/** One track's video packet from its FourCC and the data after it (everything the packet type defines). */
+function videoPacket(frameType: number, packetType: number, cc: string, data: Buffer, current: VideoContext | undefined): VideoTag {
+  if (packetType === PT_METADATA) return parseVideoMetadata(data); // inside Multitrack: FourCC, trackId, size, then the AMF0 body
+  if (packetType > PT_CODED_FRAMES_X) throw new MediaError("unsupported_packet_type"); // 5 = MPEG2TSSequenceStart, reserved
+  const codec = FOURCC_VIDEO[cc];
+  if (codec === undefined) throw new MediaError("unsupported_video_codec");
+  switch (packetType) {
+    case PT_SEQUENCE_START: {
+      // FFmpeg 6.1 (libaom, librav1e) announces AV1 with an empty av1C before the first packet and repeats the
+      // SequenceStart with the sequence header once it exists: an av1C without configOBUs is not a configuration yet.
+      if (codec === "av01" && (data.length === 0 || (data.length === 4 && data[0] === 0x81))) return { kind: "ignore" };
+      return { kind: "config", config: configFor(codec, data) };
+    }
+    case PT_SEQUENCE_END:
+      return { kind: "ignore" };
+    case PT_CODED_FRAMES:
+    case PT_CODED_FRAMES_X: {
+      if (frameType < 1 || frameType > 4) throw new MediaError("malformed_tag");
+      let cts = 0;
+      let pos = 0;
+      if (packetType === PT_CODED_FRAMES && codec !== "av01") {
+        if (pos + 3 > data.length) throw new MediaError("malformed_tag");
+        cts = (data.readUIntBE(pos, 3) << 8) >> 8; // SI24
+        pos += 3;
+      }
+      const frame = frameData(codec, data.subarray(pos), current);
+      if (frame.length === 0) return { kind: "ignore" }; // AV1 temporal unit holding only a temporal delimiter
+      return { kind: "frame", keyframe: frameType === 1, cts, data: frame };
+    }
+    default:
+      throw new MediaError("unsupported_packet_type");
+  }
+}
+
+function parseEnhancedVideoTag(body: Buffer, current: VideoContext | undefined): VideoTag {
+  const { frameType, packetType, pos: afterHeader } = enhancedVideoHeader(body);
+  let pos = afterHeader;
   if (packetType === PT_METADATA) {
     // The frame type is ignored. The FourCC (spec pseudo-code) precedes the AMF0 body; an AMF0 body never starts with
     // a byte of a FourCC (it starts with the string marker 0x02), so a sender that leaves it out is accepted too.
@@ -137,38 +178,103 @@ function parseEnhancedVideoTag(body: Buffer, current: VideoContext | undefined):
     if (pos + 1 > body.length) throw new MediaError("malformed_tag"); // video command byte, no FourCC and no body
     return { kind: "ignore" };
   }
-  if (packetType === PT_MULTITRACK_VIDEO) throw new MediaError("unsupported_multitrack");
-  if (packetType > PT_CODED_FRAMES_X) throw new MediaError("unsupported_packet_type"); // 5 = MPEG2TSSequenceStart, reserved
+  if (packetType === PT_MULTITRACK_VIDEO) throw new MediaError("unsupported_multitrack"); // parseVideoMessage splits it
+  if (packetType > PT_CODED_FRAMES_X) throw new MediaError("unsupported_packet_type");
   if (pos + 4 > body.length) throw new MediaError("malformed_tag");
-  const codec = FOURCC_VIDEO[body.toString("latin1", pos, pos + 4)];
-  if (codec === undefined) throw new MediaError("unsupported_video_codec");
-  pos += 4;
-  switch (packetType) {
-    case PT_SEQUENCE_START: {
-      const record = body.subarray(pos);
-      // FFmpeg 6.1 (libaom, librav1e) announces AV1 with an empty av1C before the first packet and repeats the
-      // SequenceStart with the sequence header once it exists: an av1C without configOBUs is not a configuration yet.
-      if (codec === "av01" && (record.length === 0 || (record.length === 4 && record[0] === 0x81))) return { kind: "ignore" };
-      return { kind: "config", config: configFor(codec, record) };
-    }
-    case PT_SEQUENCE_END:
-      return { kind: "ignore" };
-    case PT_CODED_FRAMES:
-    case PT_CODED_FRAMES_X: {
-      if (frameType < 1 || frameType > 4) throw new MediaError("malformed_tag");
-      let cts = 0;
-      if (packetType === PT_CODED_FRAMES && codec !== "av01") {
-        if (pos + 3 > body.length) throw new MediaError("malformed_tag");
-        cts = (body.readUIntBE(pos, 3) << 8) >> 8; // SI24
-        pos += 3;
-      }
-      const data = frameData(codec, body.subarray(pos), current);
-      if (data.length === 0) return { kind: "ignore" }; // AV1 temporal unit holding only a temporal delimiter
-      return { kind: "frame", keyframe: frameType === 1, cts, data };
-    }
-    default:
-      throw new MediaError("unsupported_packet_type");
+  return videoPacket(frameType, packetType, body.toString("latin1", pos, pos + 4), body.subarray(pos + 4), current);
+}
+
+/** One track of an E-RTMP multitrack packet (design P9 D11): its id and the FourCC and data of its packet. */
+interface RawTrack {
+  trackId: number;
+  cc: string;
+  data: Buffer;
+}
+
+const MT_ONE_TRACK = 0;
+const MT_MANY_TRACKS = 1;
+const MT_MANY_TRACKS_MANY_CODECS = 2;
+
+/**
+ * Splits the body of a multitrack packet (`pos` = after the AvMultitrackType / packet type byte): the shared FourCC
+ * (not for ManyTracksManyCodecs), then per track [FourCC (ManyTracksManyCodecs)] trackId UI8 [size UI24 (not OneTrack)]
+ * and its data. OneTrack's data is the rest of the message; a size that does not fit, a truncated field or no track at
+ * all is `malformed_tag`.
+ */
+function splitTracks(body: Buffer, pos: number, multitrackType: number): RawTrack[] {
+  if (multitrackType > MT_MANY_TRACKS_MANY_CODECS) throw new MediaError("unsupported_multitrack"); // 3..15 reserved
+  let sharedCc = "";
+  if (multitrackType !== MT_MANY_TRACKS_MANY_CODECS) {
+    if (pos + 4 > body.length) throw new MediaError("malformed_tag");
+    sharedCc = body.toString("latin1", pos, pos + 4);
+    pos += 4;
   }
+  const tracks: RawTrack[] = [];
+  do {
+    let cc = sharedCc;
+    if (multitrackType === MT_MANY_TRACKS_MANY_CODECS) {
+      if (pos + 4 > body.length) throw new MediaError("malformed_tag");
+      cc = body.toString("latin1", pos, pos + 4);
+      pos += 4;
+    }
+    if (pos + 1 > body.length) throw new MediaError("malformed_tag");
+    const trackId = body[pos++]!;
+    let end = body.length;
+    if (multitrackType !== MT_ONE_TRACK) {
+      if (pos + 3 > body.length) throw new MediaError("malformed_tag");
+      const size = body.readUIntBE(pos, 3);
+      pos += 3;
+      end = pos + size;
+      if (end > body.length) throw new MediaError("malformed_tag");
+    }
+    tracks.push({ trackId, cc, data: body.subarray(pos, end) });
+    pos = end;
+  } while (multitrackType !== MT_ONE_TRACK && pos < body.length);
+  return tracks;
+}
+
+/** What one track of a message carries: its tag, or the error its own packet has (the caller decides whether that ends the connection). */
+export type TrackResult<T> = { trackId: number } & ({ tag: T; error?: undefined } | { tag?: undefined; error: MediaError });
+
+export interface TrackMessage<T> {
+  /** The message was a Multitrack packet (design P9 D11). Otherwise there is exactly one entry, track 0. */
+  multitrack: boolean;
+  tracks: TrackResult<T>[];
+}
+
+function perTrack<T>(tracks: RawTrack[], parse: (t: RawTrack) => T): TrackResult<T>[] {
+  return tracks.map((t) => {
+    try {
+      return { trackId: t.trackId, tag: parse(t) };
+    } catch (e) {
+      if (e instanceof MediaError) return { trackId: t.trackId, error: e };
+      throw e;
+    }
+  });
+}
+
+/**
+ * Parses an FLV video tag body into its per-track tags (design P9 D11, R3.19): a Multitrack packet (OneTrack, ManyTracks,
+ * ManyTracksManyCodecs) gives one entry per track, anything else one entry for track 0. A violation in the packet
+ * structure (header, sizes, ModEx) throws `MediaError`; a violation inside one track's packet (codec, framing, HDR)
+ * is that entry's `error`.
+ * @param contextFor The current configuration of a track (see `parseVideoTag`).
+ */
+export function parseVideoMessage(body: Buffer, contextFor?: (trackId: number) => VideoContext | undefined): TrackMessage<VideoTag> {
+  if (body.length < 1) throw new MediaError("malformed_tag");
+  if (body[0]! & 0x80) {
+    const { frameType, packetType, pos } = enhancedVideoHeader(body);
+    if (packetType === PT_MULTITRACK_VIDEO && frameType !== FRAME_TYPE_COMMAND) {
+      if (pos >= body.length) throw new MediaError("malformed_tag");
+      const multitrackType = body[pos]! >> 4;
+      const inner = body[pos]! & 0x0f;
+      if (inner === PT_MULTITRACK_VIDEO) throw new MediaError("malformed_tag"); // the packet type fetch "MUST NOT result in Multitrack"
+      if (inner === PT_MODEX || inner > PT_METADATA) throw new MediaError("unsupported_packet_type");
+      const tracks = splitTracks(body, pos + 1, multitrackType);
+      return { multitrack: true, tracks: perTrack(tracks, (t) => videoPacket(frameType, inner, t.cc, t.data, contextFor?.(t.trackId))) };
+    }
+  }
+  return { multitrack: false, tracks: [{ trackId: 0, tag: parseVideoTag(body, contextFor?.(0)) }] };
 }
 
 /**
@@ -201,36 +307,65 @@ export function parseVideoTag(body: Buffer, current?: VideoContext): VideoTag {
   throw new MediaError("malformed_tag");
 }
 
-function parseEnhancedAudioTag(body: Buffer): AudioTag {
-  let packetType = body[0]! & 0x0f;
-  let pos = 1;
-  if (packetType === PT_MODEX) ({ packetType, pos } = skipModEx(body, pos));
-  if (packetType === AUDIO_PT_MULTITRACK) throw new MediaError("unsupported_multitrack");
+function audioPacket(packetType: number, cc: string, data: Buffer): AudioTag {
   if (packetType !== PT_SEQUENCE_START && packetType !== PT_CODED_FRAMES && packetType !== PT_SEQUENCE_END && packetType !== AUDIO_PT_MULTICHANNEL_CONFIG) {
     throw new MediaError("unsupported_packet_type"); // 3 and 6 reserved, 8..15 unknown
   }
-  if (pos + 4 > body.length) throw new MediaError("malformed_tag");
-  if (body.toString("latin1", pos, pos + 4) !== FOURCC_AAC) throw new MediaError("unsupported_audio_codec"); // Opus, fLaC, ac-3 from P9c
-  pos += 4;
+  if (cc !== FOURCC_AAC) throw new MediaError("unsupported_audio_codec"); // Opus, fLaC, ac-3 from P9c
   switch (packetType) {
     case PT_SEQUENCE_START:
-      return { kind: "config", config: parseAudioSpecificConfig(body.subarray(pos)) };
+      return { kind: "config", config: parseAudioSpecificConfig(data) };
     case PT_CODED_FRAMES:
-      if (pos >= body.length) throw new MediaError("malformed_tag");
-      return { kind: "frame", data: body.subarray(pos) };
+      if (data.length === 0) throw new MediaError("malformed_tag");
+      return { kind: "frame", data };
     case PT_SEQUENCE_END:
       return { kind: "ignore" };
     default: {
       // MultichannelConfig: AudioChannelOrder UI8 (2 = Custom, 1 = Native), channelCount UI8, mapping[count] | UI32 flags.
-      if (pos + 2 > body.length) throw new MediaError("malformed_tag");
-      const order = body[pos]!;
-      const channelCount = body[pos + 1]!;
-      const rest = body.length - (pos + 2);
+      if (data.length < 2) throw new MediaError("malformed_tag");
+      const order = data[0]!;
+      const channelCount = data[1]!;
+      const rest = data.length - 2;
       if (order === 2 && rest < channelCount) throw new MediaError("malformed_tag");
       if (order === 1 && rest < 4) throw new MediaError("malformed_tag");
       return { kind: "ignore", channelCount };
     }
   }
+}
+
+function parseEnhancedAudioTag(body: Buffer): AudioTag {
+  let packetType = body[0]! & 0x0f;
+  let pos = 1;
+  if (packetType === PT_MODEX) ({ packetType, pos } = skipModEx(body, pos));
+  if (packetType === AUDIO_PT_MULTITRACK) throw new MediaError("unsupported_multitrack"); // parseAudioMessage splits it
+  if (packetType !== PT_SEQUENCE_START && packetType !== PT_CODED_FRAMES && packetType !== PT_SEQUENCE_END && packetType !== AUDIO_PT_MULTICHANNEL_CONFIG) {
+    throw new MediaError("unsupported_packet_type"); // 3 and 6 reserved, 8..15 unknown
+  }
+  if (pos + 4 > body.length) throw new MediaError("malformed_tag");
+  return audioPacket(packetType, body.toString("latin1", pos, pos + 4), body.subarray(pos + 4));
+}
+
+/**
+ * Parses an FLV audio tag body into its per-track tags (design P9 D11): see `parseVideoMessage`. The caller uses track 0
+ * only; an error inside another track's packet is that entry's `error`.
+ */
+export function parseAudioMessage(body: Buffer): TrackMessage<AudioTag> {
+  if (body.length < 1) throw new MediaError("malformed_tag");
+  if (body[0]! >> 4 === 9) {
+    let packetType = body[0]! & 0x0f;
+    let pos = 1;
+    if (packetType === PT_MODEX) ({ packetType, pos } = skipModEx(body, pos));
+    if (packetType === AUDIO_PT_MULTITRACK) {
+      if (pos >= body.length) throw new MediaError("malformed_tag");
+      const multitrackType = body[pos]! >> 4;
+      const inner = body[pos]! & 0x0f;
+      if (inner === AUDIO_PT_MULTITRACK) throw new MediaError("malformed_tag");
+      if (inner === PT_MODEX) throw new MediaError("unsupported_packet_type");
+      const tracks = splitTracks(body, pos + 1, multitrackType);
+      return { multitrack: true, tracks: perTrack(tracks, (t) => audioPacket(inner, t.cc, t.data)) };
+    }
+  }
+  return { multitrack: false, tracks: [{ trackId: 0, tag: parseAudioTag(body) }] };
 }
 
 /** Parses an FLV audio tag body: legacy AAC (sound format 10) or E-RTMP ExAudioTagHeader (9) with `mp4a` (design §5.1, P9 D2). */

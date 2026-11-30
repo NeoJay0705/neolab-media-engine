@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { MediaError } from "../src/media/errors.js";
-import { parseAudioTag, parseVideoTag, type AudioTag, type VideoTag } from "../src/media/flv.js";
+import { parseAudioMessage, parseAudioTag, parseVideoMessage, parseVideoTag, type AudioTag, type VideoTag } from "../src/media/flv.js";
 import { parseAvcC } from "../src/media/avc.js";
 import { createMediaPipeline } from "../src/media/pipeline.js";
 import { encode } from "../src/rtmp/amf0.js";
-import { buildAv1SequenceHeader, exAudio, exVideo, fixture, modEx, obu, si24 } from "./helpers/codec-vectors.js";
+import { buildAv1SequenceHeader, exAudio, exAudioMultitrack, exVideo, exVideoMultitrack, fixture, modEx, obu, si24, type MultitrackKind } from "./helpers/codec-vectors.js";
 import { HLS, recorder } from "./helpers/media.js";
 
 /**
@@ -232,7 +232,7 @@ describe("V1: controlled failures (every violation is a MediaError, closing as p
     expect(detail(() => parseVideoTag(Buffer.from([0x14, 0, 0, 0, 0])))).toBe("unsupported_video_codec");
   });
 
-  it("Multitrack packets (video and audio, all three multitrack types) stay protocol errors until P9b", () => {
+  it("the single-tag parsers (parseVideoTag / parseAudioTag) reject a Multitrack packet: the pipeline uses parseVideoMessage / parseAudioMessage", () => {
     for (const mt of [0, 1, 2]) {
       expect(detail(() => parseVideoTag(Buffer.from([0x80 | (1 << 4) | 6, (mt << 4) | 1, ...Buffer.from("hvc1"), 0, 0, 0, 0])))).toBe("unsupported_multitrack");
       expect(detail(() => parseAudioTag(Buffer.from([0x90 | 5, (mt << 4) | 1, ...Buffer.from("mp4a"), 0, 0, 0, 0])))).toBe("unsupported_multitrack");
@@ -246,14 +246,14 @@ describe("V1: controlled failures (every violation is a MediaError, closing as p
       { video: exVideo(1, 0, "vp09", Buffer.alloc(8)), detail: "unsupported_video_codec" },
       { video: exVideo(1, 1, "vvc1", Buffer.alloc(8)), detail: "unsupported_video_codec" },
       { video: exVideo(1, 9, "hvc1"), detail: "unsupported_packet_type" },
-      { video: Buffer.from([0x80 | (1 << 4) | 6, 1, ...Buffer.from("hvc1"), 0, 0, 0, 0]), detail: "unsupported_multitrack" },
+      { video: Buffer.from([0x80 | (1 << 4) | 6, 1, ...Buffer.from("hvc1"), 0, 0, 0, 0]), detail: "malformed_tag" }, // P9b: a Multitrack packet is split; OneTrack track 0 holds a frame without data
       { audio: exAudio(1, "ec-3", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(0, ".mp3", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(1, "Opus", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(1, "fLaC", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(0, "ac-3", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(3, "mp4a", Buffer.alloc(8)), detail: "unsupported_packet_type" },
-      { audio: Buffer.from([0x90 | 5, 1, ...Buffer.from("mp4a"), 0, 0, 0, 0]), detail: "unsupported_multitrack" },
+      { audio: Buffer.from([0x90 | 5, 1, ...Buffer.from("mp4a"), 0, 0, 0, 0]), detail: "malformed_tag" }, // P9b: OneTrack track 0 holds a frame without data
     ];
     for (const b of bad) {
       const rec = recorder();
@@ -280,5 +280,162 @@ describe("V1: controlled failures (every violation is a MediaError, closing as p
     expect(rec.of("fail")).toEqual([]);
     expect(rec.of("init")[0]!.info).toMatchObject({ codecs: "hvc1.1.6.L120.90,mp4a.40.2", width: 1920, height: 1080 });
     expect(rec.of("part").length).toBeGreaterThan(0);
+  });
+});
+
+describe("V4: multitrack packets (design P9 D11, R3.19)", () => {
+  const asc = Buffer.from([0x12, 0x10]);
+  const kinds: MultitrackKind[] = ["one", "many", "manycodecs"];
+  const ns = Buffer.from([0x00, 0x03, 0xe7]);
+  const track = (trackId: number, cc: string, data: Buffer) => ({ trackId, cc, data });
+  const ids = (m: { tracks: { trackId: number }[] }): number[] => m.tracks.map((t) => t.trackId);
+  const tagOf = <T>(m: { tracks: { tag?: T; error?: MediaError }[] }, i: number): T => {
+    const t = m.tracks[i]!;
+    if (t.error) throw t.error;
+    return t.tag!;
+  };
+  /** Tracks of a kind: "one" carries the first only. */
+  const some = <T>(kind: MultitrackKind, all: T[]): T[] => (kind === "one" ? all.slice(0, 1) : all);
+
+  it("a message without Multitrack gives one entry, track 0 (legacy and enhanced)", () => {
+    const m = parseVideoMessage(Buffer.concat([Buffer.from([0x17, 0x00, 0, 0, 0]), avcC]));
+    expect(m.multitrack).toBe(false);
+    expect(ids(m)).toEqual([0]);
+    expect(cfgOf(tagOf(m, 0))).toMatchObject({ codec: "avc1" });
+    const e = parseVideoMessage(exVideo(1, 0, "hvc1", hvcC));
+    expect(e.multitrack).toBe(false);
+    expect(ids(e)).toEqual([0]);
+    const a = parseAudioMessage(exAudio(0, "mp4a", asc));
+    expect(a.multitrack).toBe(false);
+    expect(ids(a)).toEqual([0]);
+    expect(parseAudioMessage(Buffer.from([0xaf, 1, 0x21])).tracks[0]).toMatchObject({ trackId: 0, tag: { kind: "frame" } });
+  });
+
+  for (const kind of kinds) {
+    it(`video ${kind}: SequenceStart, then CodedFrames per track (SI24 composition time, keyframe flag of the message), contexts per track`, () => {
+      const cfgs = some(kind, [track(0, "avc1", avcC), track(2, "avc1", avcC), track(7, "avc1", avcC)]);
+      const cm = parseVideoMessage(exVideoMultitrack(1, 0, kind, cfgs));
+      expect(cm.multitrack).toBe(true);
+      expect(ids(cm)).toEqual(cfgs.map((t) => t.trackId));
+      for (let i = 0; i < cfgs.length; i++) expect(cfgOf(tagOf(cm, i))).toMatchObject({ codec: "avc1", width: 854, height: 480 });
+      const ctx = cfgOf(tagOf(cm, 0)) as never;
+      const asked: number[] = [];
+      const frames = some(kind, [track(0, "avc1", Buffer.concat([si24(66), avcNals])), track(2, "avc1", Buffer.concat([si24(-33 & 0xffffff), avcNals])), track(7, "avc1", Buffer.concat([si24(0), avcNals]))]);
+      const fm = parseVideoMessage(exVideoMultitrack(2, 1, kind, frames), (id) => (asked.push(id), ctx));
+      expect(asked).toEqual(frames.map((t) => t.trackId));
+      const expectedCts = [66, -33, 0];
+      for (let i = 0; i < frames.length; i++) {
+        const t = tagOf(fm, i);
+        expect(t).toMatchObject({ kind: "frame", keyframe: false, cts: expectedCts[i] });
+        expect((t as { data: Buffer }).data.equals(avcNals)).toBe(true);
+      }
+      expect(tagOf(parseVideoMessage(exVideoMultitrack(1, 3, kind, some(kind, [track(1, "avc1", avcNals), track(2, "avc1", avcNals)])), () => ctx), 0)).toMatchObject({ kind: "frame", keyframe: true, cts: 0 }); // CodedFramesX
+    });
+
+    it(`audio ${kind}: SequenceStart, CodedFrames, MultichannelConfig and SequenceEnd per track`, () => {
+      const cfg = parseAudioMessage(exAudioMultitrack(0, kind, some(kind, [track(0, "mp4a", asc), track(1, "mp4a", asc)])));
+      expect(cfg.multitrack).toBe(true);
+      expect(ids(cfg)).toEqual(kind === "one" ? [0] : [0, 1]);
+      expect(tagOf(cfg, 0)).toMatchObject({ kind: "config", config: { channels: 2 } });
+      const fr = parseAudioMessage(exAudioMultitrack(1, kind, some(kind, [track(1, "mp4a", Buffer.from([0x21, 0x22])), track(0, "mp4a", Buffer.from([0x23]))])));
+      expect(ids(fr)).toEqual(kind === "one" ? [1] : [1, 0]);
+      expect([...(tagOf(fr, 0) as { data: Buffer }).data]).toEqual([0x21, 0x22]);
+      if (kind !== "one") expect([...(tagOf(fr, 1) as { data: Buffer }).data]).toEqual([0x23]);
+      expect(tagOf(parseAudioMessage(exAudioMultitrack(4, kind, some(kind, [track(0, "mp4a", Buffer.from([1, 6, 0, 0, 0x06, 0x3f]))]))), 0)).toEqual({ kind: "ignore", channelCount: 6 });
+      expect(tagOf(parseAudioMessage(exAudioMultitrack(2, kind, some(kind, [track(0, "mp4a", Buffer.alloc(0))]))), 0)).toEqual({ kind: "ignore" });
+    });
+
+    it(`${kind}: ModEx (TimestampOffsetNano) wrapping the Multitrack packet is skipped, video and audio`, () => {
+      const v = parseVideoMessage(exVideoMultitrack(1, 0, kind, some(kind, [track(0, "avc1", avcC), track(1, "avc1", avcC)]), ns));
+      expect(v.multitrack).toBe(true);
+      expect(ids(v)).toEqual(kind === "one" ? [0] : [0, 1]);
+      expect(tagOf(v, 0)).toMatchObject({ kind: "config" });
+      const a = parseAudioMessage(exAudioMultitrack(1, kind, some(kind, [track(1, "mp4a", Buffer.from([0x21]))]), ns));
+      expect(ids(a)).toEqual([1]);
+      expect(tagOf(a, 0)).toMatchObject({ kind: "frame" });
+    });
+  }
+
+  it("ManyTracksManyCodecs: the FourCC is per track; a track with another codec is parsed on its own, an unsupported one is that track's error", () => {
+    const m = parseVideoMessage(exVideoMultitrack(1, 0, "manycodecs", [track(0, "avc1", avcC), track(1, "hvc1", hvcC), track(2, "vp09", Buffer.alloc(8)), track(3, "av01", av1C)]));
+    expect(ids(m)).toEqual([0, 1, 2, 3]);
+    expect(cfgOf(tagOf(m, 0))).toMatchObject({ codec: "avc1" });
+    expect(cfgOf(tagOf(m, 1))).toMatchObject({ codec: "hvc1" });
+    expect(m.tracks[2]!.error?.detail).toBe("unsupported_video_codec");
+    expect(cfgOf(tagOf(m, 3))).toMatchObject({ codec: "av01" });
+    const a = parseAudioMessage(exAudioMultitrack(1, "manycodecs", [track(0, "mp4a", Buffer.from([0x21])), track(1, "Opus", Buffer.from([1, 2])), track(2, "mp4a", Buffer.from([0x22]))]));
+    expect(a.tracks[0]).toMatchObject({ trackId: 0, tag: { kind: "frame" } });
+    expect(a.tracks[1]!.error?.detail).toBe("unsupported_audio_codec");
+    expect(a.tracks[2]).toMatchObject({ trackId: 2, tag: { kind: "frame" } });
+  });
+
+  it("an error inside one track (framing, unsupported shared codec, HDR metadata) is that track's error; the others parse", () => {
+    const cfg = cfgOf(parseVideoTag(exVideo(1, 0, "hvc1", hvcC))) as never;
+    const m = parseVideoMessage(exVideoMultitrack(1, 3, "many", [track(0, "hvc1", hevcNals), track(1, "hvc1", hevcNals.subarray(0, hevcNals.length - 1)), track(2, "hvc1", Buffer.alloc(0))]), () => cfg);
+    expect(m.tracks[0]).toMatchObject({ trackId: 0, tag: { kind: "frame" } });
+    expect(m.tracks[1]!.error?.detail).toBe("malformed_tag");
+    expect(m.tracks[2]!.error?.detail).toBe("malformed_tag");
+    expect(parseVideoMessage(exVideoMultitrack(1, 0, "one", [track(3, "vp09", Buffer.alloc(8))])).tracks[0]!.error?.detail).toBe("unsupported_video_codec");
+    // Metadata inside Multitrack: AMF0 body per track; an HDR transfer is that track's error
+    const sdr = encode("colorInfo", { colorConfig: { transferCharacteristics: 1 } });
+    const hdr = encode("colorInfo", { colorConfig: { transferCharacteristics: 16 } });
+    const md = parseVideoMessage(exVideoMultitrack(0, 4, "many", [track(0, "hvc1", sdr), track(1, "hvc1", hdr)]));
+    expect(md.tracks[0]).toMatchObject({ trackId: 0, tag: { kind: "ignore" } });
+    expect(md.tracks[1]!.error?.detail).toBe("hdr_unsupported");
+  });
+
+  it("a Command frame with the Multitrack packet type is a command (no tracks to split)", () => {
+    const m = parseVideoMessage(Buffer.from([0x80 | (5 << 4) | 6, 0x00]));
+    expect(m.multitrack).toBe(false);
+    expect(m.tracks).toEqual([{ trackId: 0, tag: { kind: "ignore" } }]);
+  });
+
+  it("malformed structure is malformed_tag (video and audio): truncated header, FourCC, trackId, size; a size past the message; stray bytes after the last track; no track at all", () => {
+    const v = (...b: number[]): Buffer => Buffer.from([0x80 | (1 << 4) | 6, ...b]);
+    const a = (...b: number[]): Buffer => Buffer.from([0x90 | 5, ...b]);
+    const cc = (s: string): number[] => [...Buffer.from(s)];
+    const cases: [string, number[]][] = [
+      ["no multitrack byte", []],
+      ["OneTrack: FourCC cut", [0x01, ...cc("hv")]],
+      ["OneTrack: no trackId", [0x01, ...cc("hvc1")]],
+      ["ManyTracks: no trackId", [0x11, ...cc("hvc1")]],
+      ["ManyTracks: size cut", [0x11, ...cc("hvc1"), 0, 0, 0]],
+      ["ManyTracks: size past the message", [0x11, ...cc("hvc1"), 0, 0, 0, 5, 1, 2, 3, 4]],
+      ["ManyTracks: second track's size past the message", [0x11, ...cc("hvc1"), 0, 0, 0, 1, 0x61, 1, 0, 0, 9, 1]],
+      ["ManyTracks: stray byte after the last track", [0x11, ...cc("hvc1"), 0, 0, 0, 1, 0x61, 0x7f]],
+      ["ManyTracks: nothing after the shared FourCC", [0x11, ...cc("hvc1")]],
+      ["ManyTracksManyCodecs: nothing after the type byte", [0x21]],
+      ["ManyTracksManyCodecs: FourCC cut", [0x21, ...cc("hv")]],
+      ["ManyTracksManyCodecs: no trackId", [0x21, ...cc("hvc1")]],
+      ["ManyTracksManyCodecs: size past the message", [0x21, ...cc("hvc1"), 0, 0, 0, 9, 1]],
+    ];
+    for (const [name, bytes] of cases) {
+      expect(detail(() => parseVideoMessage(v(...bytes))), `video ${name}`).toBe("malformed_tag");
+      // the audio packet type nibble is the same position; FourCC "mp4a" in place of "hvc1"
+      const audioBytes = Buffer.from(bytes).toString("latin1").replace("hvc1", "mp4a");
+      if (bytes.length > 0) expect(detail(() => parseAudioMessage(a(...Buffer.from(audioBytes, "latin1")))), `audio ${name}`).toBe("malformed_tag");
+    }
+    expect(detail(() => parseAudioMessage(a()))).toBe("malformed_tag");
+    expect(detail(() => parseVideoMessage(Buffer.from([0x80 | (1 << 4) | 6])))).toBe("malformed_tag");
+    // a size that is exactly the rest is fine (including 0 for a track without data: SequenceEnd)
+    expect(tagOf(parseVideoMessage(v(0x12, ...cc("hvc1"), 0, 0, 0, 0)), 0)).toEqual({ kind: "ignore" });
+    expect(detail(() => parseVideoMessage(Buffer.from([0x80 | (1 << 4) | 7, 0, 0, 0, 1])))).toBe("malformed_tag"); // ModEx data cut
+  });
+
+  it("the packet type inside Multitrack: Multitrack is malformed, ModEx / reserved are unsupported; a reserved multitrack type is unsupported_multitrack", () => {
+    const tr = [track(0, "hvc1", Buffer.alloc(4))];
+    expect(detail(() => parseVideoMessage(exVideoMultitrack(1, 6, "one", tr)))).toBe("malformed_tag");
+    expect(detail(() => parseVideoMessage(exVideoMultitrack(1, 7, "one", tr)))).toBe("unsupported_packet_type");
+    expect(detail(() => parseVideoMessage(exVideoMultitrack(1, 5, "one", tr)))).toBe("unsupported_packet_type");
+    expect(detail(() => parseVideoMessage(exVideoMultitrack(1, 9, "one", tr)))).toBe("unsupported_packet_type");
+    const atr = [track(0, "mp4a", Buffer.alloc(4))];
+    expect(detail(() => parseAudioMessage(exAudioMultitrack(5, "one", atr)))).toBe("malformed_tag");
+    expect(detail(() => parseAudioMessage(exAudioMultitrack(7, "one", atr)))).toBe("unsupported_packet_type");
+    for (const mt of [3, 4, 15]) {
+      expect(detail(() => parseVideoMessage(Buffer.from([0x80 | (1 << 4) | 6, (mt << 4) | 1, ...Buffer.from("hvc1"), 0, 0, 0, 0])))).toBe("unsupported_multitrack");
+      expect(detail(() => parseAudioMessage(Buffer.from([0x90 | 5, (mt << 4) | 1, ...Buffer.from("mp4a"), 0, 0, 0, 0])))).toBe("unsupported_multitrack");
+    }
+    // an unsupported inner packet type of audio is the track's error (the caller ignores tracks but 0)
+    expect(parseAudioMessage(exAudioMultitrack(3, "one", atr)).tracks[0]!.error?.detail).toBe("unsupported_packet_type");
   });
 });

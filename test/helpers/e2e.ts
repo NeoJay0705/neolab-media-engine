@@ -50,7 +50,10 @@ export async function startFull(o: FullOptions = {}): Promise<Full> {
     nodeId: "node-test",
     bootId: "boot-test",
     logger,
-    sinkFactory: (info, ctl) => createMediaPipeline({ hls: config.hls, timestampToleranceMs: config.rtmp.timestampToleranceMs, timestampJumpMs: config.rtmp.timestampJumpMs, logger, output: store.output(info.connectionId, info.streamId) }, ctl),
+    sinkFactory: (info, ctl) => {
+      const output = store.output(info.connectionId, info.streamId);
+      return createMediaPipeline({ hls: config.hls, timestampToleranceMs: config.rtmp.timestampToleranceMs, timestampJumpMs: config.rtmp.timestampJumpMs, logger, output, addRendition: output.addRendition }, ctl);
+    },
   });
   const h = await http.listen();
   const r = await rtmp.listen();

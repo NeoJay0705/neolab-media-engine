@@ -9,6 +9,7 @@ import { createLogger } from "../src/log/index.js";
 import { createMediaPipeline, measuredFrameRate } from "../src/media/pipeline.js";
 import { MetadataHub, type Message } from "../src/metadata/index.js";
 import type { MediaSink } from "../src/rtmp/sink.js";
+import { goldenTap } from "./helpers/golden.js";
 import { CID, Producer, SID } from "./helpers/hls.js";
 import { feed, ffmpegFlv, HLS, readFlv, recorder, type FlvTag } from "./helpers/media.js";
 import { asRes, fakeReq, FakeRes, sleep, startHubServer, Subscriber, type HubFixture } from "./helpers/metadata.js";
@@ -31,24 +32,24 @@ describe("V8: playlist tag", () => {
     fx = await startHubServer();
     const p = new Producer(fx.store.output(CID, SID));
     p.upTo(2);
-    const text = renderPlaylist(fx.store.get(CID)!.view());
+    const text = renderPlaylist(fx.store.get(CID)!.primary.view());
     const l = text.split("\n");
     expect(l[1]).toMatch(/^#EXT-X-VERSION:/);
     expect(l[2]).toBe("#EXT-X-INDEPENDENT-SEGMENTS");
     expect(l.filter((x) => x === "#EXT-X-INDEPENDENT-SEGMENTS")).toHaveLength(1);
     const s = await Subscriber.open(fx.port, { streamIds: [SID] });
     await s.waitFor(() => s.snapshotEnded());
-    expect(render(s.state.connections.get(CID), "")).toBe(text);
+    expect(render(s.state.connections.get(CID).renditions.get("0"), "")).toBe(text);
   });
 });
 
 describe("V8: hello", () => {
-  it("has protocolVersion 1, nodeId, bootId and the configured heartbeatIntervalMs, without ver", async () => {
+  it("has protocolVersion 2, nodeId, bootId and the configured heartbeatIntervalMs, without ver", async () => {
     fx = await startHubServer({ heartbeatIntervalMs: 12345 });
     const s = await Subscriber.open(fx.port, { streamIds: [SID] });
     await s.waitFor(() => s.snapshotEnded());
-    expect(s.messages[0]).toEqual({ type: "hello", protocolVersion: 1, nodeId: "node-test", bootId: "boot-test", heartbeatIntervalMs: 12345 });
-    expect(s.state.hello).toEqual({ protocolVersion: 1, nodeId: "node-test", bootId: "boot-test", heartbeatIntervalMs: 12345 });
+    expect(s.messages[0]).toEqual({ type: "hello", protocolVersion: 2, nodeId: "node-test", bootId: "boot-test", heartbeatIntervalMs: 12345 });
+    expect(s.state.hello).toEqual({ protocolVersion: 2, nodeId: "node-test", bootId: "boot-test", heartbeatIntervalMs: 12345 });
     s.destroy();
   });
 });
@@ -202,7 +203,7 @@ describe("V8: heartbeat timer rules (fake timers, D7)", () => {
 
 describe("V8: example builder apply", () => {
   it("returns the state unchanged for heartbeat and for an unknown type, before the connectionId lookup", () => {
-    const s0 = apply(createState(), { type: "hello", protocolVersion: 1, nodeId: "n", bootId: "b", heartbeatIntervalMs: 5000 });
+    const s0 = apply(createState(), { type: "hello", protocolVersion: 2, nodeId: "n", bootId: "b", heartbeatIntervalMs: 5000 });
     expect(apply(s0, { type: "heartbeat" })).toBe(s0);
     expect(apply(s0, { type: "heartbeat", connectionId: "nope", ver: 9 })).toBe(s0);
     expect(apply(s0, { type: "future_thing", connectionId: "nope", ver: 1, extra: true })).toBe(s0);
@@ -239,7 +240,7 @@ describe("V8: complete segments of a store ended without segmentEnd report frame
     out.end();
     const s = await Subscriber.open(fx.port, { streamIds: [SID] });
     await s.waitFor(() => s.snapshotEnded());
-    const segs = s.ofType("stream")[0]!["segments"] as { msn: number; complete: boolean; frameRate: number }[];
+    const segs = (s.ofType("stream")[0]!["renditions"] as Record<string, unknown>[])[0]!["segments"] as { msn: number; complete: boolean; frameRate: number }[];
     expect(segs.map((x) => [x.msn, x.complete, x.frameRate])).toEqual([[0, true, 29.97], [1, true, 0]]);
     s.destroy();
   });
@@ -269,7 +270,7 @@ afterAll(() => {
 const HLS_FFMPEG = { maxSegmentDurationSec: 12 };
 const pipe = (f: HubFixture, cid = CID): MediaSink => {
   const rec = recorder();
-  return createMediaPipeline({ hls: { ...HLS, ...HLS_FFMPEG }, logger: rec.logger, output: f.store.output(cid, SID), now: () => 1_700_000_000_000 }, rec.ctl);
+  return createMediaPipeline({ hls: { ...HLS, ...HLS_FFMPEG }, logger: rec.logger, output: goldenTap(f.store.output(cid, SID)), now: () => 1_700_000_000_000 }, rec.ctl);
 };
 
 
@@ -284,20 +285,20 @@ describe("V8: init / stream audio fields from an FFmpeg input", () => {
     await sub.waitFor(() => sub.snapshotEnded());
     feed(sink, flv["st48"]!); // 48 kHz stereo
     await sub.waitFor(() => sub.ofType("stream").length === 1, 3000, "stream message");
-    const inits0 = sub.ofType("stream")[0]!["inits"] as Inits;
+    const inits0 = (sub.ofType("stream")[0]!["renditions"] as Record<string, unknown>[])[0]!["inits"] as Inits;
     expect(inits0).toHaveLength(1);
     expect(inits0[0]).toMatchObject({ version: 0, channels: 2, sampleRate: 48000 });
 
     // a later snapshot (new subscriber) has the same fields
     const late = await Subscriber.open(f.port, { streamIds: [SID] });
     await late.waitFor(() => late.snapshotEnded());
-    expect((late.ofType("stream")[0]!["inits"] as Inits)[0]).toMatchObject({ channels: 2, sampleRate: 48000 });
+    expect(((late.ofType("stream")[0]!["renditions"] as Record<string, unknown>[])[0]!["inits"] as Inits)[0]).toMatchObject({ channels: 2, sampleRate: 48000 });
 
     // config change: 44.1 kHz mono
     feed(sink, flv["mono44"]!, Math.max(...flv["st48"]!.map((t) => t.ts)) + 100);
     await sub.waitFor(() => sub.ofType("init").length === 1, 3000, "init message");
     expect(sub.ofType("init")[0]).toMatchObject({ connectionId: CID, version: 1, channels: 1, sampleRate: 44100 });
-    expect(sub.state.connections.get(CID).inits.map((i: { version: number; channels: number; sampleRate: number }) => [i.version, i.channels, i.sampleRate])).toEqual([[0, 2, 48000], [1, 1, 44100]]);
+    expect(sub.state.connections.get(CID).renditions.get("0").inits.map((i: { version: number; channels: number; sampleRate: number }) => [i.version, i.channels, i.sampleRate])).toEqual([[0, 2, 48000], [1, 1, 44100]]);
     expect(sub.error).toBeUndefined();
     sink.close("unpublished");
     late.destroy();
@@ -329,7 +330,7 @@ describe("V8: frameRate from FFmpeg inputs", () => {
 
       const snap = await Subscriber.open(f.port, { streamIds: [SID] });
       await snap.waitFor(() => snap.snapshotEnded());
-      const segs = snap.ofType("stream")[0]!["segments"] as { complete: boolean; durationSec: number; frameRate: number }[];
+      const segs = (snap.ofType("stream")[0]!["renditions"] as Record<string, unknown>[])[0]!["segments"] as { complete: boolean; durationSec: number; frameRate: number }[];
       expect(segs.length).toBe(ends.length);
       const fromSnapshot: number[] = [];
       for (const s of segs) {
@@ -362,7 +363,7 @@ describe("V8: frameRate from FFmpeg inputs", () => {
     expect(ends[0]!["frameRate"]).toBe(0);
     const snap = await Subscriber.open(f.port, { streamIds: [SID] });
     await snap.waitFor(() => snap.snapshotEnded());
-    const segs = snap.ofType("stream")[0]!["segments"] as { complete: boolean; frameRate: number }[];
+    const segs = (snap.ofType("stream")[0]!["renditions"] as Record<string, unknown>[])[0]!["segments"] as { complete: boolean; frameRate: number }[];
     expect(segs.map((s) => [s.complete, s.frameRate])).toEqual([[true, 0]]);
     live.destroy();
     snap.destroy();

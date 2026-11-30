@@ -111,6 +111,10 @@ describe("V7 signal drain and exit flush", () => {
     expect(streamAt).toBeGreaterThan(0);
     expect(streamAt).toBeLessThan(types2.indexOf("snapshot_end"));
     expect(s2.messages[streamAt]).toMatchObject({ streamId: "stream-p2", ended: false });
+    // protocol v2: the stream carries the renditions; a single-track publish has just the primary
+    expect(s2.messages[0]).toMatchObject({ type: "hello", protocolVersion: 2 });
+    const renditions = s2.messages[streamAt]!["renditions"] as Array<Record<string, unknown>>;
+    expect(renditions.map((r) => [r["rendition"], r["role"], r["base"]])).toEqual([["0", "source", `live/${connectionId}/`]]);
     expect(s1.ended).toBe(false);
     expect(s2.ended).toBe(false);
 

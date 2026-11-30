@@ -331,6 +331,47 @@ export function exAudio(packetType: number, cc: string, payload: Buffer = Buffer
   return Buffer.concat([Buffer.from([0x90 | packetType]), fourcc(cc), payload]);
 }
 
+// ---- E-RTMP multitrack packet builders (AvMultitrackType: 0 OneTrack, 1 ManyTracks, 2 ManyTracksManyCodecs) ----
+
+export type MultitrackKind = "one" | "many" | "manycodecs";
+
+export interface MtTrack {
+  trackId: number;
+  /** FourCC: shared by all tracks for "one" / "many" (the first track's is used), per track for "manycodecs". */
+  cc: string;
+  /** The packet data after the FourCC (SI24 + NALUs for a CodedFrames packet, a configuration record, ...). */
+  data: Buffer;
+}
+
+const ui24 = (n: number): Buffer => Buffer.from([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+
+/** The bytes after the packet type: [type << 4 | inner packet type], [FourCC], per track [FourCC] trackId [UI24 size] data. */
+export function multitrackBody(kind: MultitrackKind, inner: number, tracks: MtTrack[]): Buffer {
+  const type = kind === "one" ? 0 : kind === "many" ? 1 : 2;
+  if (kind === "one" && tracks.length !== 1) throw new Error("OneTrack carries one track");
+  const parts: Buffer[] = [Buffer.from([(type << 4) | inner])];
+  if (kind !== "manycodecs") parts.push(fourcc(tracks[0]!.cc));
+  for (const t of tracks) {
+    if (kind === "manycodecs") parts.push(fourcc(t.cc));
+    parts.push(Buffer.from([t.trackId]));
+    if (kind !== "one") parts.push(ui24(t.data.length));
+    parts.push(t.data);
+  }
+  return Buffer.concat(parts);
+}
+
+/** Multitrack video tag body; `modExData` wraps the packet in a ModEx packet (TimestampOffsetNano). */
+export function exVideoMultitrack(frameType: number, inner: number, kind: MultitrackKind, tracks: MtTrack[], modExData?: Buffer): Buffer {
+  const rest = multitrackBody(kind, inner, tracks);
+  return modExData === undefined ? Buffer.concat([Buffer.from([0x80 | (frameType << 4) | 6]), rest]) : modEx(0x80 | (frameType << 4), modExData, 6, rest);
+}
+
+/** Multitrack audio tag body. */
+export function exAudioMultitrack(inner: number, kind: MultitrackKind, tracks: MtTrack[], modExData?: Buffer): Buffer {
+  const rest = multitrackBody(kind, inner, tracks);
+  return modExData === undefined ? Buffer.concat([Buffer.from([0x90 | 5]), rest]) : modEx(0x90, modExData, 5, rest);
+}
+
 // ---- fixtures ----
 
 const FIXTURES = join(import.meta.dirname, "..", "fixtures");

@@ -4,8 +4,8 @@ import type { AddressInfo, Socket } from "node:net";
 import type { Config } from "../config/index.js";
 import { bearerCheck } from "./bearer.js";
 import { closeHttpServer } from "./close.js";
-import { renderPlaylist } from "../hls/playlist.js";
-import type { ConnectionState, HlsStore } from "../hls/store.js";
+import { renderMaster, renderPlaylist } from "../hls/playlist.js";
+import type { HlsStore, RenditionState } from "../hls/store.js";
 import { partCheck, playlistCheck, Waiters, type Check, type Held } from "../hls/waiters.js";
 import type { Logger } from "../log/index.js";
 import type { EngineMetrics, MediaKind } from "../metrics/engine.js";
@@ -52,7 +52,8 @@ const CACHE_BLOCKING = "public, max-age=1";
 const CACHE_PLAYLIST = "no-cache";
 const CACHE_ERROR = "no-store";
 
-const PATH_RE = /^\/live\/([^/]+)\/([^/]+)$/;
+/** `live/<cid>/<file>` (rendition "0") or `live/<cid>/r<id>/<file>`; there is no `r0/` alias (P9 D12). */
+const PATH_RE = /^\/live\/([^/]+)\/(?:r([1-9][0-9]{0,14})\/)?([^/]+)$/;
 const MEDIA_FILE_RE = /^(init-[0-9]+\.mp4|seg-[0-9]+\.m4s|part-[0-9]+\.[0-9]+\.m4s)$/;
 const CANONICAL_INT = /^(0|[1-9][0-9]{0,14})$/;
 
@@ -93,15 +94,15 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
   const partTargetSec = config.hls.partTargetMs / 1000;
   const advancePartLimit = partTargetSec < 1 ? 3 / partTargetSec : 3;
 
-  const servePlaylist = (res: http.ServerResponse, state: ConnectionState, blocking: boolean): void => {
+  const servePlaylist = (res: http.ServerResponse, state: RenditionState, blocking: boolean): void => {
     const body = Buffer.from(renderPlaylist(state.view()));
     ok(res, PLAYLIST_TYPE, blocking ? CACHE_BLOCKING : CACHE_PLAYLIST, body);
   };
 
-  const hold = (res: http.ServerResponse, id: string, check: Check, onReady: (s: ConnectionState) => void): void => {
-    const held: Held = waiters.hold(id, check, (outcome) => {
+  const hold = (res: http.ServerResponse, id: string, rid: string, check: Check, onReady: (s: RenditionState) => void): void => {
+    const held: Held = waiters.hold(id, rid, check, (outcome) => {
       if (outcome === "timeout") return sendError(res, 503, "hold timeout", { "Retry-After": "1" });
-      const s = store.get(id);
+      const s = store.getRendition(id, rid);
       if (outcome === "gone" || !s) return sendError(res, 404, "not found");
       onReady(s);
     });
@@ -109,7 +110,7 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
     res.on("close", () => held.cancel());
   };
 
-  const handlePlaylist = (res: http.ServerResponse, id: string, params: URLSearchParams): void => {
+  const handlePlaylist = (res: http.ServerResponse, id: string, rid: string, params: URLSearchParams): void => {
     const read = (name: string): number | undefined | "bad" => {
       const all = params.getAll(name);
       if (all.length === 0) return undefined;
@@ -120,7 +121,7 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
     if (msn === "bad" || part === "bad") return sendError(res, 400, "invalid _HLS_msn / _HLS_part");
     if (part !== undefined && msn === undefined) return sendError(res, 400, "_HLS_part requires _HLS_msn");
 
-    const state = store.get(id);
+    const state = store.getRendition(id, rid);
     if (!state) return sendError(res, 404, "not found");
     const blocking = msn !== undefined;
     if (msn === undefined || state.ended) return servePlaylist(res, state, blocking);
@@ -138,11 +139,18 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       const distance = msn === last.msn ? part - last.index : part + (msn - last.msn);
       if (distance > advancePartLimit) return sendError(res, 400, "_HLS_part too far ahead");
     }
-    hold(res, id, check, (s) => servePlaylist(res, s, true));
+    hold(res, id, rid, check, (s) => servePlaylist(res, s, true));
   };
 
-  const handleMedia = (res: http.ServerResponse, id: string, file: string): void => {
-    const state = store.get(id);
+  /** `master.m3u8` (P9 D12): the non-removed renditions with output; 404 until the connection has output. */
+  const handleMaster = (res: http.ServerResponse, id: string): void => {
+    const entries = store.get(id)?.masterEntries() ?? [];
+    if (entries.length === 0) return sendError(res, 404, "not found");
+    ok(res, PLAYLIST_TYPE, CACHE_PLAYLIST, Buffer.from(renderMaster(entries)));
+  };
+
+  const handleMedia = (res: http.ServerResponse, id: string, rid: string, file: string): void => {
+    const state = store.getRendition(id, rid);
     if (!state) return sendError(res, 404, "not found");
     const send = (b: Buffer | undefined): void => (b ? ok(res, MEDIA_TYPE, CACHE_MEDIA, b) : sendError(res, 404, "not found"));
 
@@ -164,7 +172,7 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       if (v === "gone") return sendError(res, 404, "not found");
       // "ready" or a hinted part that is not produced yet: held until it exists.
       if (v === "ready") return send(state.getPart(msn, index));
-      return hold(res, id, check, (s) => send(s.getPart(msn, index)));
+      return hold(res, id, rid, check, (s) => send(s.getPart(msn, index)));
     }
     sendError(res, 404, "not found");
   };
@@ -207,13 +215,19 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       }
       const m = PATH_RE.exec(url.pathname);
       if (!m) return sendError(res, 404, "not found");
-      const [, id, file] = m as unknown as [string, string, string];
+      const [, id, rend, file] = m as unknown as [string, string, string | undefined, string];
+      const rid = rend ?? "0";
+      if (file === "master.m3u8") {
+        if (rend !== undefined) return sendError(res, 404, "not found");
+        kind = "playlist";
+        return handleMaster(res, id);
+      }
       if (file === "llhls.m3u8") {
         kind = url.searchParams.has("_HLS_msn") ? "blocking_playlist" : "playlist";
-        return handlePlaylist(res, id, url.searchParams);
+        return handlePlaylist(res, id, rid, url.searchParams);
       }
       if (MEDIA_FILE_RE.test(file)) kind = "media";
-      handleMedia(res, id, file);
+      handleMedia(res, id, rid, file);
     } catch (e) {
       logger.error("http handler failed", { error: (e as Error).message });
       if (!res.headersSent) sendError(res, 500, "internal error");

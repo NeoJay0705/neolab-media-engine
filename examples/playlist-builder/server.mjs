@@ -1,9 +1,11 @@
 // Example playlist builder (P3 design section 7). FOR TESTS AND DEMOS ONLY: not hardened, no TLS, no re-subscription.
 //
 // Subscribes once to the engine's metadata stream (POST /v1/metadata/subscribe, NDJSON, one batch per line), reduces the
-// messages with ./state.mjs and serves the LL-HLS media playlist of every connection it knows:
-//   GET /live/{connectionId}/llhls.m3u8[?_HLS_msn=M[&_HLS_part=N]]
-// Every URI in the playlist is absolute, under the engine's media origin. It never requests the engine's playlist.
+// messages with ./state.mjs (protocol v2) and serves, for every connection it knows:
+//   GET /live/{connectionId}/llhls.m3u8[?_HLS_msn=M[&_HLS_part=N]]      the media playlist of the primary rendition
+//   GET /live/{connectionId}/r{id}/llhls.m3u8[?...]                      the media playlist of rendition {id} (>= 1)
+//   GET /live/{connectionId}/master.m3u8                                 the multivariant playlist (relative URIs: the builder's own playlists)
+// Every URI in a media playlist is absolute, under the engine's media origin. It never requests the engine's playlists.
 //
 // Blocking reload follows the engine (src/http/server.ts, src/hls/waiters.ts): _HLS_msn alone is satisfied when a segment
 // with msn >= M is complete; with _HLS_part N when the part (M, N) or a later one exists; an ended connection is returned
@@ -21,10 +23,10 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { pathToFileURL } from "node:url";
-import { apply, createState, render } from "./state.mjs";
+import { apply, createState, render, renderMaster } from "./state.mjs";
 
 const PLAYLIST_TYPE = "application/vnd.apple.mpegurl";
-const PATH_RE = /^\/live\/([^/]+)\/llhls\.m3u8$/;
+const PATH_RE = /^\/live\/([^/]+)\/(?:r([1-9][0-9]{0,14})\/)?(llhls|master)\.m3u8$/;
 const CANONICAL_INT = /^(0|[1-9][0-9]{0,14})$/;
 
 /** Canonical decimal only (as the engine does); "bad" otherwise, undefined when absent. */
@@ -69,17 +71,17 @@ export async function startPlaylistBuilder(config) {
   const mediaRoot = `${mediaUrl.replace(/\/+$/, "")}/`;
 
   let state = createState();
-  /** Held blocking requests: { cid, msn, part, settle(outcome), timer } */
+  /** Held blocking requests: { cid, rid, msn, part, settle(outcome), timer } */
   const held = new Set();
 
   const evaluate = () => {
     for (const w of [...held]) {
-      const conn = state.connections.get(w.cid);
-      if (conn && satisfied(conn, w.msn, w.part)) w.settle("ready");
+      const r = state.connections.get(w.cid)?.renditions.get(w.rid);
+      if (r && satisfied(r, w.msn, w.part)) w.settle("ready");
     }
   };
 
-  const servePlaylist = (res, conn) => send(res, 200, render(conn, new URL(conn.base, mediaRoot).href), PLAYLIST_TYPE);
+  const servePlaylist = (res, r) => send(res, 200, render(r, new URL(r.base, mediaRoot).href), PLAYLIST_TYPE);
 
   const handler = (req, res) => {
     try {
@@ -91,24 +93,31 @@ export async function startPlaylistBuilder(config) {
       const m = PATH_RE.exec(url.pathname);
       if (!m) return send(res, 404, "not found\n");
       const cid = decodeURIComponent(m[1]);
+      const rid = m[2] ?? "0";
+      const conn = state.connections.get(cid);
+      if (m[3] === "master") {
+        const text = m[2] === undefined && conn ? renderMaster(conn) : null;
+        return text === null ? send(res, 404, "not found\n") : send(res, 200, text, PLAYLIST_TYPE);
+      }
+      const r = conn?.renditions.get(rid);
       const msn = readInt(url.searchParams, "_HLS_msn");
       const part = readInt(url.searchParams, "_HLS_part");
       if (msn === "bad" || part === "bad") return send(res, 400, "invalid _HLS_msn / _HLS_part\n");
       if (part !== undefined && msn === undefined) return send(res, 400, "_HLS_part requires _HLS_msn\n");
-      const conn = state.connections.get(cid);
-      if (!conn) return send(res, 404, "not found\n");
-      if (msn === undefined || satisfied(conn, msn, part)) return servePlaylist(res, conn);
+      if (!r) return send(res, 404, "not found\n");
+      if (msn === undefined || satisfied(r, msn, part)) return servePlaylist(res, r);
 
       const w = {
         cid,
+        rid,
         msn,
         part,
-        timer: setTimeout(() => w.settle("timeout"), 3 * conn.targetDuration * 1000),
+        timer: setTimeout(() => w.settle("timeout"), 3 * r.targetDuration * 1000),
         settle(outcome) {
           if (!held.delete(w)) return;
           clearTimeout(w.timer);
           if (res.destroyed) return;
-          const now = state.connections.get(cid);
+          const now = state.connections.get(cid)?.renditions.get(rid);
           if (outcome === "timeout" || !now) return send(res, outcome === "timeout" ? 503 : 404, outcome === "timeout" ? "hold timeout\n" : "not found\n");
           servePlaylist(res, now);
         },

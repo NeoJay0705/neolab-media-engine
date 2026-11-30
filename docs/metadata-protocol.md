@@ -1,6 +1,6 @@
 # Metadata Subscription Protocol
 
-Protocol version: **1**.
+Protocol version: **2** (P9: renditions). Version 1 had one rendition per connection with the playlist fields directly in `stream` and no `rendition` field.
 
 The media engine owns this protocol; subscribers (for example a playlist server) follow it. The metadata is enough to build LL-HLS playlists for the engine's output without reading media.
 
@@ -45,24 +45,27 @@ The subscription ends when the subscriber closes it, when the engine disconnects
 
 ## 4. Messages
 
-All URIs are relative. `base` is the connection directory relative to the media origin root; the other URIs are relative to `base`, as in the engine's own playlist. `programDateTime` is epoch milliseconds. Durations are seconds.
+All URIs are relative. A connection has one or more renditions (`"0"` is the source and always exists). The connection's `base` is its directory relative to the media origin root; each rendition's `base` is its own directory (`"0"`: the connection's `base`; others: `<connection base>r<id>/`); the URIs of a rendition's messages are relative to that rendition's `base`, as in the engine's own playlists. `programDateTime` is epoch milliseconds. Durations are seconds.
 
 ```text
 hello:         { type, protocolVersion, nodeId, bootId, heartbeatIntervalMs }
 snapshot_end:  { type }
 heartbeat:     { type }
-stream:        { type, ver, connectionId, streamId, base,
-                 targetDuration, partTarget, mediaSequence, discontinuitySequence,
-                 inits:    [ { version, uri, codecs, width, height, channels, sampleRate } ],
-                 segments: [ { msn, initVersion, discontinuity, programDateTime, complete, durationSec,
-                               bitrate?, frameRate?, uri?,        // complete segments only
-                               parts: [ { index, durationSec, independent, bytes, uri } ] } ],
-                 hint: { msn, index, uri } | null, ended }
-init:          { type, ver, connectionId, version, uri, codecs, width, height, channels, sampleRate }
-segment_start: { type, ver, connectionId, msn, initVersion, discontinuity, programDateTime }
-part:          { type, ver, connectionId, msn, index, durationSec, independent, bytes, uri }
-hint:          { type, ver, connectionId, msn, index, uri }
-segment_end:   { type, ver, connectionId, msn, durationSec, bitrate, frameRate, uri,
+stream:        { type, ver, connectionId, streamId, base, targetDuration, partTarget, ended,
+                 renditions: [ { rendition, base, role, track?, targetBitrate?, ended, removed?,
+                   mediaSequence, discontinuitySequence,
+                   inits:    [ { version, uri, codecs, width, height, channels, sampleRate } ],
+                   segments: [ { msn, initVersion, discontinuity, programDateTime, complete, durationSec,
+                                 bitrate?, frameRate?, uri?,        // complete segments only
+                                 parts: [ { index, durationSec, independent, bytes, gap?, uri } ] } ],
+                   hint: { msn, index, uri } | null } ] }
+rendition_added:   { type, ver, connectionId, rendition, base, role, track?, targetBitrate?, discontinuitySequence }
+rendition_removed: { type, ver, connectionId, rendition }
+init:          { type, ver, connectionId, rendition, version, uri, codecs, width, height, channels, sampleRate }
+segment_start: { type, ver, connectionId, rendition, msn, initVersion, discontinuity, programDateTime }
+part:          { type, ver, connectionId, rendition, msn, index, durationSec, independent, bytes, gap?, uri }
+hint:          { type, ver, connectionId, rendition, msn, index, uri }
+segment_end:   { type, ver, connectionId, rendition, msn, durationSec, bitrate, frameRate, gap?, uri,
                  mediaSequence, discontinuitySequence }
 closed:        { type, ver, connectionId }
 ```
@@ -73,7 +76,12 @@ closed:        { type, ver, connectionId }
 | `nodeId`, `bootId` | The engine instance; they apply to every message of the subscription. A new `bootId` means the engine restarted |
 | `connectionId` | One ingest connection. Every reconnect is a new `connectionId`; states of different connections are independent, also when they share a `streamId` |
 | `streamId` | The backend's stream identity, from the admission hook |
-| `targetDuration`, `partTarget` | `EXT-X-TARGETDURATION` and `EXT-X-PART-INF:PART-TARGET` |
+| `targetDuration`, `partTarget` | `EXT-X-TARGETDURATION` and `EXT-X-PART-INF:PART-TARGET`; the same for every rendition |
+| `rendition` | Rendition id within the connection: `"0"` = source, then `"1"`, `"2"`, … in creation order. Ids are not reused |
+| `role` | `source` (rendition `"0"`), `track` (an encoder multitrack video track; `track` is its track id), `transcode` (a server-transcoded rendition from the hook list), `compat` (the server-added H.264 rendition at the source resolution) |
+| `targetBitrate` | Configured video bitrate (bit/s) of a transcoded rendition; absent for `source` and `track` |
+| `removed` / `rendition_removed` | The rendition ended (its playlist gets `EXT-X-ENDLIST`) and is no longer offered in the multivariant playlist; its media stays readable until the connection's retention ends. `"0"` is never removed |
+| `gap` | The part or segment has no media (`GAP=YES` on the part; `EXT-X-GAP` before the segment's `EXTINF` if any part is a gap). Its URI is not fetchable; `bytes` is 0 |
 | `mediaSequence` | The oldest available segment (sliding window); older segments are gone |
 | `discontinuitySequence` | `EXT-X-DISCONTINUITY-SEQUENCE` |
 | `codecs` | RFC 6381 codecs string (`CODECS`) |
@@ -84,7 +92,9 @@ closed:        { type, ver, connectionId }
 | `independent` | The part starts with a keyframe (`INDEPENDENT=YES`) |
 | `discontinuity` | The segment follows a codec or parameter change or a source timestamp jump (`EXT-X-DISCONTINUITY`). `initVersion` is new only when the codec configuration changed; after a timestamp jump alone it stays the same. After a timestamp jump `programDateTime` is re-anchored to wall-clock time. Write `EXT-X-MAP` at every discontinuity |
 | `hint` | The next part (`EXT-X-PRELOAD-HINT`); `null` when none. A `part` equal to the hint, and `closed`, clear it |
-| `ended` / `closed` | The connection ended; its playlist gets `EXT-X-ENDLIST` |
+| `ended` / `closed` | The connection ended; every rendition's playlist gets `EXT-X-ENDLIST` |
+
+Multivariant playlist (as the engine's `master.m3u8`): one `EXT-X-STREAM-INF` per rendition that has output and is not removed, with `BANDWIDTH` = the highest `bitrate` of its complete segments, else `targetBitrate`, else the bitrate of its emitted parts; `CODECS` and `RESOLUTION` from its latest init; `FRAME-RATE` as above; URI `<rendition base relative to the connection base>llhls.m3u8`. The reference implementation (§9) renders it.
 
 ## 5. Ordering rules (`ver`)
 
@@ -95,6 +105,7 @@ closed:        { type, ver, connectionId }
 - `ver = lastVer + 1`: apply it.
 - `ver > lastVer + 1` happens only for `closed` (the connection's state was removed while the engine was coalescing): mark the connection ended. Any other gap is an error; re-subscribe.
 - A message for a connection that has no state yet (no `stream` received) never happens.
+- One `ver` sequence covers all renditions of a connection. Nothing of a rendition is sent before its first segment; a rendition other than `"0"` then appears with `rendition_added`, `init` and `segment_start` with consecutive `ver`s. Rendition `"0"` comes with the `stream` message and has no `rendition_added`.
 
 Applying the messages to an empty state reproduces the engine's playlist state.
 
@@ -113,4 +124,4 @@ When the engine has written nothing for `heartbeatIntervalMs` (from `hello`), it
 
 ## 9. Reference implementation
 
-`examples/playlist-builder/state.mjs` applies the messages and renders LL-HLS media playlists; `examples/playlist-builder/server.mjs` serves them.
+`examples/playlist-builder/state.mjs` applies the messages and renders the LL-HLS media playlists of every rendition and the multivariant playlist; `examples/playlist-builder/server.mjs` serves them.

@@ -84,6 +84,8 @@ interface Known {
   closedSent: boolean;
   /** `removed` arrived before the closed message was sent. */
   removed: boolean;
+  /** The `ver` of the last `stream` message sent: changes up to it are contained in it and are not sent again. */
+  sentVer: number;
 }
 
 interface HubCtx {
@@ -231,7 +233,7 @@ class Subscription {
       const snap = this.ctx.store.snapshot(id);
       if (!snap || !matchesFilter(this.filter, snap.streamId)) continue;
       msgs.push(streamMessage(id, snap));
-      this.known.set(id, { closedSent: false, removed: false });
+      this.known.set(id, { closedSent: false, removed: false, sentVer: snap.ver });
       if (snap.ended) {
         msgs.push(closedMessage(id, snap.ver));
         this.known.get(id)!.closedSent = true;
@@ -283,11 +285,12 @@ class Subscription {
     }
     const k = this.known.get(connectionId);
     if (!k) {
-      if (change.type === "init") return; // the stream message carries the inits
+      // P9 D14, every change type: an unknown connection gets its `stream` first, which already contains the change.
+      // Not visible yet (changes before the primary's first segment): nothing to send, `stream` follows later.
       const snap = this.ctx.store.snapshot(connectionId);
       if (!snap) return;
       this.push(streamMessage(connectionId, snap));
-      const entry: Known = { closedSent: false, removed: false };
+      const entry: Known = { closedSent: false, removed: false, sentVer: snap.ver };
       this.known.set(connectionId, entry);
       if (change.type === "ended") {
         this.push(closedMessage(connectionId, ver));
@@ -295,6 +298,10 @@ class Subscription {
       }
       return;
     }
+    // One store operation reports several changes after applying all of them (`rendition_added`, `init`,
+    // `segment_start`): when the `stream` message above was taken in the middle, the rest is already contained in it.
+    // `closed` is always sent.
+    if (change.type !== "ended" && ver <= k.sentVer) return;
     this.push(msg());
     if (change.type === "ended") k.closedSent = true;
   }
@@ -354,7 +361,9 @@ class Subscription {
         const snap = this.ctx.store.snapshot(id);
         if (!snap) continue;
         msgs.push(streamMessage(id, snap));
-        if (!this.known.has(id)) this.known.set(id, { closedSent: false, removed: false });
+        const known = this.known.get(id);
+        if (known) known.sentVer = snap.ver;
+        else this.known.set(id, { closedSent: false, removed: false, sentVer: snap.ver });
         if (msgs.length >= this.ctx.n) break;
       }
       this.writeLine(msgs);

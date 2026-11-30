@@ -146,12 +146,16 @@ describe("V3 HTTP: headers (§6.5), methods, routing", () => {
     check(await get(f.base, url("init-0.mp4")), 200, "video/mp4", IMM);
     check(await get(f.base, url("seg-0.m4s")), 200, "video/mp4", IMM);
     check(await get(f.base, url("part-0.1.m4s")), 200, "video/mp4", IMM);
+    check(await get(f.base, url("master.m3u8")), 200, MP, "no-cache"); // P9 D12: the connection's master playlist
     // errors: no-store
     check(await get(f.base, url(`${PL}?_HLS_part=1`)), 400, null, "no-store");
     check(await get(f.base, url(`${PL}?_HLS_msn=99`)), 400, null, "no-store");
     check(await get(f.base, url("part-1.9.m4s")), 404, null, "no-store");
     check(await get(f.base, url("seg-1.m4s")), 404, null, "no-store");
     check(await get(f.base, "/live/nope/llhls.m3u8"), 404, null, "no-store");
+    check(await get(f.base, "/live/nope/master.m3u8"), 404, null, "no-store");
+    check(await get(f.base, `/live/${CID}/r0/${PL}`), 404, null, "no-store"); // rendition 0 is the primary at the connection's path only
+    check(await get(f.base, `/live/${CID}/r1/${PL}`), 404, null, "no-store"); // no such rendition
     check(await get(f.base, "/elsewhere"), 404, null, "no-store");
     check(await get(f.base, url(PL), { method: "POST" }), 405, null, "no-store");
     check(await get(f.base, url(PL), { method: "DELETE" }), 405, null, "no-store");

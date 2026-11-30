@@ -24,7 +24,7 @@ const NO_PROGRESS_MS = 1500;
 const SLOW_READ_BYTES = 3072;
 const SLOW_FEED_STEPS = 300;
 const KICK_MS = 700;
-const LONG = "x".repeat(1500);
+const LONG = "x".repeat(1484); // v2 adds `"rendition":"0",` (16 bytes) to every message: 1484 keeps them at the v1 size (the kernel-buffer timing of this test is sensitive to it)
 const LIVE = `live-${LONG}`;
 
 let fx: HubFixture | undefined;
@@ -125,7 +125,7 @@ async function slowTick(sub: Subscriber, probe?: () => void, perRead?: number): 
   return n;
 }
 
-const engine = (f: HubFixture, cid: string): string => renderPlaylist(f.store.get(cid)!.view());
+const engine = (f: HubFixture, cid: string): string => renderPlaylist(f.store.get(cid)!.primary.view());
 
 describe("V5: slow consumers (real TCP)", () => {
   it("a non-reading client: queue stops growing; after reading resumes: stream for dirty, closed for ended/removed, equal playlist", async () => {
@@ -202,11 +202,11 @@ describe("V5: slow consumers (real TCP)", () => {
     // 3. the client resumes reading
     sub.resume();
     await sub.waitFor(() => !sum(f).coalescing, 15000, "leave coalescing");
-    const livePlaylist = (): string => render(sub.state.connections.get(LIVE), "");
+    const livePlaylist = (): string => render(sub.state.connections.get(LIVE).renditions.get("0"), "");
     await sub.waitFor(() => sub.state.connections.get(LIVE)?.lastVer === f.store.snapshot(LIVE)!.ver && sub.state.connections.get("fresh-1")?.lastVer === f.store.snapshot("fresh-1")!.ver, 15000, "converge");
     expect(sub.error).toBeUndefined();
     expect(livePlaylist()).toBe(engine(f, LIVE));
-    expect(render(sub.state.connections.get("fresh-1"), "")).toBe(engine(f, "fresh-1"));
+    expect(render(sub.state.connections.get("fresh-1").renditions.get("0"), "")).toBe(engine(f, "fresh-1"));
     // closed exactly once for each connection that closed during the pause, including the removed one
     expect(sub.of("ended-1").filter((m) => m.type === "closed")).toHaveLength(1);
     expect(sub.of("removed-1").filter((m) => m.type === "closed")).toHaveLength(1);
@@ -372,7 +372,7 @@ describe("V5: slow consumers (real TCP)", () => {
     expect(sub.closed || sub.ended).toBe(true);
     expect(sub.state.connections.get("c1")!.lastVer).toBe(ver);
     expect(sub.error).toBeUndefined();
-    expect(render(sub.state.connections.get("c1"), "")).toBe(engine(f, "c1"));
+    expect(render(sub.state.connections.get("c1").renditions.get("0"), "")).toBe(engine(f, "c1"));
     expect(f.hub.subscriptionCount).toBe(0);
   });
 
@@ -405,7 +405,7 @@ describe("V5: slow consumers (real TCP)", () => {
     expect(sub.of("ended-1").filter((m) => m.type === "closed")).toHaveLength(1);
     expect(sub.state.connections.get("ended-1").ended).toBe(true);
     expect(sub.state.connections.get(LIVE)!.lastVer).toBe(f.store.snapshot(LIVE)!.ver);
-    expect(render(sub.state.connections.get(LIVE), "")).toBe(engine(f, LIVE));
+    expect(render(sub.state.connections.get(LIVE).renditions.get("0"), "")).toBe(engine(f, LIVE));
   }, 30000);
 });
 

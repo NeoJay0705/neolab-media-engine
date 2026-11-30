@@ -1,12 +1,14 @@
-import type { ConnectionState, HlsStore } from "./store.js";
+import type { HlsStore, RenditionState } from "./store.js";
 
 /*
  * Held-request registry (design §6.3). Spec: draft-pantos-hls-rfc8216bis-22 §6.2.5.2 (Blocking Playlist Reload) and
- * §6.2.6 (Preload Hints).
+ * §6.2.6 (Preload Hints). Requests are held per rendition (P9 D12). A removed rendition is ended: its playlist requests
+ * are answered with the ENDLIST playlist, its part requests are "gone" (R5.3). A part that became a gap part has no
+ * media: "gone" (P9 D13).
  */
 
 export type Verdict = "wait" | "ready" | "gone";
-export type Check = (state: ConnectionState | undefined) => Verdict;
+export type Check = (state: RenditionState | undefined) => Verdict;
 export type Outcome = "ready" | "gone" | "timeout";
 
 /**
@@ -26,7 +28,7 @@ export function playlistCheck(msn: number, part: number | undefined): Check {
   };
 }
 
-/** A request for a part that is the current preload hint waits until produced; any other missing part is "gone". */
+/** A request for a part that is the current preload hint waits until produced; any other missing part (and a gap part) is "gone". */
 export function partCheck(msn: number, index: number): Check {
   return (s) => {
     if (!s) return "gone";
@@ -38,6 +40,7 @@ export function partCheck(msn: number, index: number): Check {
 
 interface Waiter {
   connectionId: string;
+  rendition: string;
   check: Check;
   settle: (o: Outcome) => void;
   timer: NodeJS.Timeout;
@@ -63,9 +66,10 @@ export class Waiters {
   }
 
   /** Holds a request until `check` stops saying "wait", the hold timeout fires or `cancel()` is called. */
-  hold(connectionId: string, check: Check, settle: (o: Outcome) => void): Held {
+  hold(connectionId: string, rendition: string, check: Check, settle: (o: Outcome) => void): Held {
     const w: Waiter = {
       connectionId,
+      rendition,
       check,
       settle,
       timer: setTimeout(() => this.finish(w, "timeout"), this.holdTimeoutMs),
@@ -86,10 +90,9 @@ export class Waiters {
   }
 
   private evaluate(connectionId: string): void {
-    const state = this.store.get(connectionId);
     for (const w of [...this.held]) {
       if (w.connectionId !== connectionId) continue;
-      const v = w.check(state);
+      const v = w.check(this.store.getRendition(connectionId, w.rendition));
       if (v !== "wait") this.finish(w, v);
     }
   }

@@ -5,6 +5,7 @@ import type { Config } from "../../src/config/index.js";
 import { createLogger, type Logger } from "../../src/log/index.js";
 import type { InitInfo, PipelineOutput } from "../../src/media/pipeline.js";
 import type { SinkControl } from "../../src/rtmp/sink.js";
+import { goldenTrack } from "./golden.js";
 
 export const HLS: Config["hls"] = {
   partTargetMs: 500,
@@ -77,7 +78,7 @@ export interface Recorder {
 
 /** Records every PipelineOutput / SinkControl call, in order. */
 export function recorder(): Recorder {
-  const events: Ev[] = [];
+  const events = goldenTrack<Ev[]>([]);
   const logs: Record<string, unknown>[] = [];
   const output: PipelineOutput = {
     init: (version, bytes, info) => events.push({ e: "init", version, bytes, info }),

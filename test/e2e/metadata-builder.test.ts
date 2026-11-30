@@ -5,7 +5,13 @@ import { startPlayerServer } from "../../examples/player/serve.mjs";
 import { startPlaylistBuilder } from "../../examples/playlist-builder/server.mjs";
 import { cleanupProcesses, closers, dir, METADATA_SECRET, publish, setup } from "../helpers/process.js";
 
-/** Design P3 §8 V1: FFmpeg -> engine process -> metadata stream -> playlist builders -> hls.js; final playlists equal the engine's. */
+/**
+ * Design P3 §8 V1 (metadata protocol v2, P9 V7): FFmpeg -> engine process -> metadata stream -> playlist builders -> hls.js;
+ * final playlists equal the engine's. hls.js plays builder A's multivariant playlist (master.m3u8) and follows it to the
+ * builder's media playlist. This e2e is single-rendition on purpose: the engine process of the e2e has no source of a second
+ * rendition (that is a P9c follower, not wired in main.ts), and a test-only hook into another process would change what is
+ * tested. Two renditions, gaps and a removal are covered with byte equality in-process (test/metadata-v2.test.ts).
+ */
 
 let browser: Browser | undefined;
 
@@ -74,18 +80,26 @@ it("V1: hls.js plays builder A's playlist; both builders' final playlists equal 
   const urlA = `http://127.0.0.1:${a.port}/live/${cid}/llhls.m3u8`;
   const urlB = `http://127.0.0.1:${b.port}/live/${cid}/llhls.m3u8`;
   const urlEngine = `${node.mediaBase}/live/${cid}/llhls.m3u8`;
+  const masterA = `http://127.0.0.1:${a.port}/live/${cid}/master.m3u8`;
+  const masterB = `http://127.0.0.1:${b.port}/live/${cid}/master.m3u8`;
+  const masterEngine = `${node.mediaBase}/live/${cid}/master.m3u8`;
   await waitText(urlA, (t) => t.includes("#EXTINF:") && t.includes("#EXT-X-PRELOAD-HINT"), "builder A live playlist");
   await waitText(urlB, (t) => t.includes("#EXT-X-PART:"), "builder B live playlist");
+  // the multivariant playlist: the builders' equal the engine's byte for byte (relative URIs, one variant)
+  const engineMaster = await waitText(masterEngine, (t) => t.includes("#EXT-X-STREAM-INF"), "engine master playlist");
+  expect(engineMaster).toMatch(/^#EXTM3U\n#EXT-X-VERSION:\d+\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=\d+,CODECS="[^"]+",RESOLUTION=320x\d+(,FRAME-RATE=[\d.]+)?\nllhls\.m3u8\n$/);
+  expect(await waitText(masterA, (t) => t.includes("#EXT-X-STREAM-INF"), "builder A master playlist")).toBe(await waitText(masterEngine, () => true, "engine master"));
+  expect((await text(masterB)).text).toBe((await text(masterEngine)).text);
   const liveA = (await text(urlA)).text;
   console.log(`builder A live playlist excerpt:\n${liveA.split("\n").slice(0, 10).join("\n")}`);
   expect(liveA).toContain(`URI="${node.mediaBase}/live/${cid}/`);
 
-  // hls.js (Chrome) plays builder A's playlist.
+  // hls.js (Chrome) plays builder A's multivariant playlist (-> its media playlist).
   const player = await startPlayerServer({ port: 0, host: "127.0.0.1" });
   closers.push(() => player.close());
   browser = await chromium.launch({ channel: "chrome", headless: true });
   const page = await browser.newPage();
-  await page.goto(`http://127.0.0.1:${player.port}/?src=${encodeURIComponent(urlA)}`);
+  await page.goto(`http://127.0.0.1:${player.port}/?src=${encodeURIComponent(masterA)}`);
   const time = (): Promise<number> => page.evaluate(() => (document.getElementById("video") as HTMLVideoElement).currentTime);
   await page.waitForFunction(() => (document.getElementById("video") as HTMLVideoElement).currentTime > 0, undefined, { timeout: 30000 });
   const t0 = await time();
@@ -108,6 +122,11 @@ it("V1: hls.js plays builder A's playlist; both builders' final playlists equal 
   ff.proc.kill("SIGINT");
   await ff.exit;
   const engineFinal = await waitText(urlEngine, (t) => t.includes("#EXT-X-ENDLIST"), "engine ENDLIST");
+  // an ended connection keeps its variant (BANDWIDTH follows the segments completed since, so compare final to final)
+  const engineMasterFinal = (await text(masterEngine)).text;
+  expect(engineMasterFinal).toMatch(/#EXT-X-STREAM-INF/);
+  expect((await text(masterA)).text).toBe(engineMasterFinal);
+  expect((await text(masterB)).text).toBe(engineMasterFinal);
   const finalA = await waitText(urlA, (t) => t.includes("#EXT-X-ENDLIST"), "builder A ENDLIST");
   const finalB = await waitText(urlB, (t) => t.includes("#EXT-X-ENDLIST"), "builder B ENDLIST");
 

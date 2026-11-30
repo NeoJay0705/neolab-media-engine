@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { Cutter, type CutterOutput, type CutterPart } from "../src/media/cutter.js";
 import type { AudioSample, VideoSample } from "../src/media/fmp4.js";
+import { Scheduler, type SchedulerCommand } from "../src/media/scheduler.js";
 import { createLogger } from "../src/log/index.js";
+import { goldenTrack } from "./helpers/golden.js";
 
 const PART = 500 * 90;
 const SEG = 2000 * 90;
@@ -14,8 +16,59 @@ type CEv =
   | { e: "hint"; msn: number; index: number }
   | { e: "segmentEnd"; msn: number; durationTicks: number; videoFrames: number; firstVideoDts: number; lastVideoDts: number };
 
+/**
+ * P9 follow mode: the segment decisions are the Scheduler's, the Cutter follows them. This is the synchronous primary wiring
+ * (what RenditionPipeline does for the primary) reduced to the cutter's own events: the scheduler sees each frame first, its
+ * `start` command makes the frame the cutter's segment start (`begin`, or the `boundary` that closes the open segment) and an
+ * `end{flush}` flushes the cutter.
+ */
+class Follow {
+  private start: Extract<SchedulerCommand, { type: "start" }> | undefined;
+  private fmt = { audioRate: 48000, audioFrameSamples: 1024 };
+  readonly scheduler = new Scheduler({ partTargetTicks: PART, segmentTargetTicks: SEG, maxSegmentTicks: MAX, now: () => 0, canStart: () => true });
+
+  constructor(private readonly cutter: Cutter) {
+    this.scheduler.markPublished();
+    this.scheduler.subscribe((c) => {
+      if (c.type === "start") this.start = c;
+      else if (c.type === "end" && c.reason === "flush") this.cutter.flush({ hintNext: c.hintNext });
+    });
+  }
+
+  /** Starts the stream at keyframe `first` (the scheduler decides; the audio parameters are the segment's). */
+  begin(first: VideoSample, opts: { discontinuity: boolean; audioRate: number; audioFrameSamples: number }): void {
+    this.fmt = { audioRate: opts.audioRate, audioFrameSamples: opts.audioFrameSamples };
+    expect(this.pushVideo(first)).toBeUndefined();
+    expect(this.cutter.open).toBe(true);
+  }
+
+  pushVideo(f: VideoSample): "segment_too_long" | undefined {
+    const r = this.scheduler.frame({ dts: f.dts, pts: f.dts + f.cts, keyframe: f.keyframe });
+    if (r) return r;
+    const s = this.start;
+    this.start = undefined;
+    if (!s) {
+      if (this.cutter.open) this.cutter.pushVideo(f);
+    } else if (this.cutter.open) {
+      this.cutter.pushVideo(f, { msn: s.msn, discontinuity: s.discontinuity });
+    } else {
+      this.cutter.begin(f, { msn: s.msn, discontinuity: s.discontinuity, ...this.fmt });
+    }
+    return undefined;
+  }
+
+  pushAudio(a: AudioSample): void {
+    this.cutter.pushAudio(a);
+  }
+
+  /** End of the stream: the scheduler's `end{flush}` closes the open part and segment. */
+  flush(): void {
+    this.scheduler.close();
+  }
+}
+
 function setup() {
-  const events: CEv[] = [];
+  const events = goldenTrack<CEv[]>([]);
   const logs: Record<string, unknown>[] = [];
   const out: CutterOutput = {
     segmentStart: (s) => events.push({ e: "segmentStart", msn: s.msn, startDts: s.startDts }),
@@ -24,7 +77,7 @@ function setup() {
     segmentEnd: (s) => events.push({ e: "segmentEnd", ...s }),
   };
   const logger = createLogger((l) => logs.push(JSON.parse(l) as Record<string, unknown>));
-  const cutter = new Cutter({ partTargetTicks: PART, segmentTargetTicks: SEG, maxSegmentTicks: MAX }, out, logger);
+  const cutter = new Follow(new Cutter({ partTargetTicks: PART, segmentTargetTicks: SEG, maxSegmentTicks: MAX }, out, logger));
   return { cutter, events, logs };
 }
 

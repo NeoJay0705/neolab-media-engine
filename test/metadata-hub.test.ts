@@ -15,8 +15,8 @@ afterEach(async () => {
   fx = undefined;
 });
 
-const engine = (f: HubFixture, cid: string): string => renderPlaylist(f.store.get(cid)!.view());
-const reduced = (s: Subscriber, cid: string): string => render(s.state.connections.get(cid), "");
+const engine = (f: HubFixture, cid: string): string => renderPlaylist(f.store.get(cid)!.primary.view());
+const reduced = (s: Subscriber, cid: string): string => render(s.state.connections.get(cid).renditions.get("0"), "");
 const lastVerOf = (s: Subscriber, cid: string): number | undefined => s.state.connections.get(cid)?.lastVer;
 
 /** Waits until the subscriber applied everything the store has for `cid`, then compares the playlists. */
@@ -39,7 +39,7 @@ describe("V2: hub + state.mjs converge to the engine's playlist", () => {
     expect(a.headers["transfer-encoding"]).toBe("chunked");
     await a.waitFor(() => a.snapshotEnded());
     expect(a.messages).toEqual([
-      { type: "hello", protocolVersion: 1, nodeId: "node-test", bootId: "boot-test", heartbeatIntervalMs: 60000 },
+      { type: "hello", protocolVersion: 2, nodeId: "node-test", bootId: "boot-test", heartbeatIntervalMs: 60000 },
       { type: "snapshot_end" },
     ]);
 
@@ -55,8 +55,8 @@ describe("V2: hub + state.mjs converge to the engine's playlist", () => {
     expect(reduced(a, CID)).not.toContain("ENDLIST");
     p.complete(3, 2); // 4th complete 1 s segment: msn 0 is evicted
     await checkpoint(f, a, CID);
-    expect(a.state.connections.get(CID).mediaSequence).toBe(1);
-    expect(a.state.connections.get(CID).segments.map((s: { msn: number }) => s.msn)).toEqual([1, 2, 3, 4]);
+    expect(a.state.connections.get(CID).renditions.get("0").mediaSequence).toBe(1);
+    expect(a.state.connections.get(CID).renditions.get("0").segments.map((s: { msn: number }) => s.msn)).toEqual([1, 2, 3, 4]);
 
     // a subscription opened mid-stream converges the same way
     const b = await Subscriber.open(f.port, { shard: { k: 0, n: 1 } });
@@ -77,8 +77,8 @@ describe("V2: hub + state.mjs converge to the engine's playlist", () => {
     for (const m of [5, 6, 7, 8]) p.complete(m, 2, { next: { initVersion: 1 } });
     await checkpoint(f, a, CID);
     await checkpoint(f, b, CID);
-    expect(a.state.connections.get(CID).discontinuitySequence).toBe(1); // the discontinuity segment was evicted
-    expect(a.state.connections.get(CID).mediaSequence).toBe(6);
+    expect(a.state.connections.get(CID).renditions.get("0").discontinuitySequence).toBe(1); // the discontinuity segment was evicted
+    expect(a.state.connections.get(CID).renditions.get("0").mediaSequence).toBe(6);
     expect(a.ofType("segment_end").map((m) => m["discontinuitySequence"])).toContain(1);
 
     // zero-duration segment: bitrate 0
@@ -96,12 +96,14 @@ describe("V2: hub + state.mjs converge to the engine's playlist", () => {
     expect(a.ofType("segment_end")[0]).toMatchObject({ msn: 0, bitrate: 128, uri: "seg-0.m4s", mediaSequence: 0, discontinuitySequence: 0 });
     expect(a.ofType("hint")[0]).toMatchObject({ msn: 0, index: 0, uri: "part-0.0.m4s" });
     // the stream message of b carries parts' bytes, complete segments' bitrate/uri and the hint with its uri
-    const st = b.ofType("stream")[0]! as unknown as { segments: { complete: boolean; bitrate?: number; uri?: string; parts: { bytes: number; uri: string }[] }[]; hint: unknown; base: string; partTarget: number };
+    const st = b.ofType("stream")[0]! as unknown as { renditions: { segments: { complete: boolean; bitrate?: number; uri?: string; parts: { bytes: number; uri: string }[] }[]; hint: unknown; base: string }[]; base: string; partTarget: number };
+    expect(st.renditions.map((r) => r.base)).toEqual([`live/${CID}/`]);
+    const stSegments = st.renditions[0]!.segments;
     expect(st.base).toBe(`live/${CID}/`);
     expect(st.partTarget).toBe(0.5);
-    expect(st.segments.filter((s) => s.complete).every((s) => s.bitrate === 128 && /^seg-\d+\.m4s$/.test(s.uri!))).toBe(true);
-    expect(st.segments.filter((s) => !s.complete).every((s) => s.bitrate === undefined && s.uri === undefined)).toBe(true);
-    expect(st.segments[0]!.parts[0]).toMatchObject({ bytes: 8, uri: expect.stringMatching(/^part-\d+\.\d+\.m4s$/) });
+    expect(stSegments.filter((s) => s.complete).every((s) => s.bitrate === 128 && /^seg-\d+\.m4s$/.test(s.uri!))).toBe(true);
+    expect(stSegments.filter((s) => !s.complete).every((s) => s.bitrate === undefined && s.uri === undefined)).toBe(true);
+    expect(stSegments[0]!.parts[0]).toMatchObject({ bytes: 8, uri: expect.stringMatching(/^part-\d+\.\d+\.m4s$/) });
 
     // ver of the connection's messages: the first is a stream, then contiguous
     for (const s of [a, b]) {
@@ -113,7 +115,7 @@ describe("V2: hub + state.mjs converge to the engine's playlist", () => {
       expect(s.messages.filter((m) => m.type === "hello" || m.type === "snapshot_end").every((m) => !("ver" in m))).toBe(true);
     }
     // the init of an unknown connection is dropped: a's first message for the connection is the stream, not init 0
-    expect(a.of(CID)[0]!["inits"]).toEqual([{ version: 0, uri: "init-0.mp4", codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360, channels: 2, sampleRate: 48000 }]);
+    expect((a.of(CID)[0]!["renditions"] as { inits: unknown }[])[0]!.inits).toEqual([{ version: 0, uri: "init-0.mp4", codecs: "avc1.64001f,mp4a.40.2", width: 640, height: 360, channels: 2, sampleRate: 48000 }]);
 
     // close: exactly one closed per subscription
     out.end();
