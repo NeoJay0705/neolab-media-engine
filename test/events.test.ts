@@ -111,7 +111,7 @@ function makeSender(url: string, over: Partial<EventSenderOptions> = {}, cfg: { 
   const logger = createLogger((l) => lines.push(l));
   const sender = new EventSender(
     { url, timeoutMs: cfg.timeoutMs ?? 2000, bufferSize: cfg.bufferSize ?? 10000 },
-    { nodeId: "node-1", bootId: "boot-1", secret: SECRET, logger, initialBackoffMs: 20, maxBackoffMs: 80, ...over },
+    { nodeId: "node-1", bootId: "boot-1", secret: () => SECRET, logger, initialBackoffMs: 20, maxBackoffMs: 80, ...over },
   );
   return { sender, lines };
 }

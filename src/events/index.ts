@@ -33,8 +33,8 @@ export type LifecycleEvent = NodeUpEvent | StreamEvent | ClosedEvent;
 export interface EventSenderOptions {
   nodeId: string;
   bootId: string;
-  /** hook.secret (design D3). Sent only as the bearer credential; never logged. */
-  secret: string;
+  /** hook.secret (design D3), read on every delivery attempt (P7 design D4). Sent only as the bearer credential; never logged. */
+  secret: () => string;
   logger: Logger;
   /** First retry delay. Default 500. */
   initialBackoffMs?: number;
@@ -215,7 +215,7 @@ export class EventSender {
     try {
       const res = await fetch(this.cfg.url, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.o.secret}` },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.o.secret()}` },
         body: JSON.stringify({ events: batch }),
         redirect: "manual", // never forward the bearer secret to a redirect target
         signal: sig,

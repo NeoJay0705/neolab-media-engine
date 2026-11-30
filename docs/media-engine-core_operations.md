@@ -29,6 +29,14 @@ PROXY protocol: `rtmp.proxyProtocol` / `rtmps.proxyProtocol` (default `false`). 
 
 Secrets live only in the config file; they are never logged. Use `config.example.json` as a template; never commit a real config.
 
+`control.secret`, `metadata.secret` and `http.shieldSecret` accept one string or an array of strings; any listed value is accepted. `hook.secret` is one string.
+
+Rotation without restart (`SIGHUP` re-reads the config file, design `media-engine-core_P7-credential-reload_design.md`):
+- Inbound secret: add the new value next to the old one → `SIGHUP` → move the callers to the new value → remove the old value → `SIGHUP`.
+- `hook.secret`: make the backend accept both the old and the new value → change it → `SIGHUP` (later hook calls and event deliveries, including retries of queued events, use the new value) → the backend drops the old value.
+
+A reload is all-or-nothing: an invalid config, certificate or key keeps every running value (log `config reload failed`). Other changed keys, and enabling or disabling RTMPS, HTTP TLS or the Shield check, are not applied (log `config reloaded` at `warn` with `ignored` key names); they need a restart (drain first). Open connections, including metadata subscriptions, are not affected by a reload.
+
 ## 3. Health and draining
 
 - Liveness: `GET /health/live`. Readiness: `GET /health/ready` — 503 `{"error":"draining"}` while draining, else 503 `{"error":"full"}` while the stream count is at `rtmp.maxStreams`, else 200. Point the L4 LB health check at readiness so a draining or full engine stops receiving new publishes.
@@ -78,6 +86,7 @@ Every metric below maps to an action. No metric label carries a `connectionId` o
 | `engine_events_dropped_total`, `engine_event_delivery_failures_total` | Any drop, or sustained failures | Check the backend event endpoint; the backend reconciles with `GET /v1/connections` |
 | `engine_connections_closed_total{reason="protocol_error"\|"timeout"\|"limit_exceeded"}` | Spikes | Check encoders or the network |
 | `engine_http_responses_total{code=~"5.."}`, `{code="401"}` | Spikes (health endpoints are not counted) | 5xx: check load; 401: check the Shield / subscriber credentials |
+| `engine_config_reloads_total{result="failure"}` | Any increase | Fix the config file or certificate files (see the `config reload failed` log line) and send `SIGHUP` again |
 
 ## 9. Logs
 
@@ -85,4 +94,4 @@ JSON lines on stdout. `log.level` (default `info`; `debug`, `info`, `warn`, `err
 
 ## 10. TLS
 
-Certificates and keys are read once at start; an unreadable or invalid file stops the start (exit code 1). Replacing a certificate requires a restart (drain first).
+Certificates and keys are read at start; an unreadable or invalid file stops the start (exit code 1). To replace a certificate, update the files (or `certPath` / `keyPath`) and send `SIGHUP`: new TLS connections use the new certificate, open ones keep theirs. Enabling or disabling TLS on a listener requires a restart.

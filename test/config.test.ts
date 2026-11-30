@@ -54,8 +54,8 @@ describe("loadConfig", () => {
       hook: { url: "http://127.0.0.1:3000/hook", secret: "change-me", timeoutMs: 3000, maxConcurrent: 100 },
       http: { host: "0.0.0.0", port: 8080 },
       hls: { partTargetMs: 500, segmentTargetMs: 2000, maxSegmentDurationSec: 12, extraWindowSegments: 0, retentionMs: 60000 },
-      control: { host: "0.0.0.0", port: 8090, secret: "change-me" },
-      metadata: { secret: "change-me", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 5000 },
+      control: { host: "0.0.0.0", port: 8090, secret: ["change-me"] },
+      metadata: { secret: ["change-me"], batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 5000 },
       events: { url: "http://127.0.0.1:3000/events", timeoutMs: 3000, bufferSize: 10000 },
       advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
       shutdown: { flushTimeoutMs: 5000 },
@@ -144,7 +144,7 @@ describe("loadConfig", () => {
     expect("rtmps" in c).toBe(false);
     expect("shieldSecret" in c.http).toBe(false);
     expect("tls" in c.http).toBe(false);
-    expect(c.control).toEqual({ host: "0.0.0.0", port: 8090, secret: "c" });
+    expect(c.control).toEqual({ host: "0.0.0.0", port: 8090, secret: ["c"] });
     expect(c.events).toEqual({ url: "http://127.0.0.1:1/events", timeoutMs: 3000, bufferSize: 10000 });
   });
 
@@ -159,7 +159,7 @@ describe("loadConfig", () => {
     );
     expect(c.rtmps).toEqual({ host: "0.0.0.0", port: 0, proxyProtocol: false, certPath: "/c.pem", keyPath: "/k.pem" });
     expect(c.http.tls).toEqual({ certPath: "/c.pem", keyPath: "/k.pem" });
-    expect(c.http.shieldSecret).toBe("x");
+    expect(c.http.shieldSecret).toEqual(["x"]);
     expect(c.shutdown).toEqual({ maxDrainWaitMs: 60000, flushTimeoutMs: 100 });
   });
 
@@ -189,7 +189,7 @@ describe("loadConfig", () => {
     expect(problems({ ...base(), metadata: {} })).toContain("metadata.secret");
     expect(problems({ ...base(), metadata: { secret: "" } })).toContain("metadata.secret");
     expect(problems({ ...base(), metadata: { secret: "m", extra: 1 } })).toContain("metadata.extra");
-    expect(loadConfig(write(base())).metadata).toEqual({ secret: "m", batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 5000 });
+    expect(loadConfig(write(base())).metadata).toEqual({ secret: ["m"], batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 5000 });
   });
 
   it("V8: metadata numeric bounds", () => {
@@ -265,6 +265,60 @@ describe("loadConfig", () => {
     const p = join(dir, "bad.json");
     writeFileSync(p, "{not json");
     expect(() => loadConfig(p)).toThrow(ConfigError);
+  });
+
+  describe("P7 credential lists (V1)", () => {
+    it("V1: string and array forms of control.secret, metadata.secret and http.shieldSecret parse to lists", () => {
+      const one = loadConfig(write({ ...base(), http: { shieldSecret: "s1" } }));
+      expect(one.control.secret).toEqual(["c"]);
+      expect(one.metadata.secret).toEqual(["m"]);
+      expect(one.http.shieldSecret).toEqual(["s1"]);
+      const many = loadConfig(write({ ...base(), control: { secret: ["c1", "c2"] }, metadata: { secret: ["m1", "m2", "m3"] }, http: { shieldSecret: ["a", "b"] } }));
+      expect(many.control.secret).toEqual(["c1", "c2"]);
+      expect(many.metadata.secret).toEqual(["m1", "m2", "m3"]);
+      expect(many.http.shieldSecret).toEqual(["a", "b"]);
+      expect(loadConfig(write({ ...base(), http: { shieldSecret: ["only"] } })).http.shieldSecret).toEqual(["only"]);
+    });
+
+    it("V1: [], \"\", an empty-string element and a non-string element are rejected for the three inbound secrets", () => {
+      const cases: Array<[string, (v: unknown) => unknown]> = [
+        ["control.secret", (v) => ({ ...base(), control: { secret: v } })],
+        ["metadata.secret", (v) => ({ ...base(), metadata: { secret: v } })],
+        ["http.shieldSecret", (v) => ({ ...base(), http: { shieldSecret: v } })],
+      ];
+      for (const [name, make] of cases) {
+        for (const bad of [[], "", ["ok", ""], ["ok", 1], [null], [["nested"]], 5, {}]) {
+          expect(problems(make(bad)), `${name} ${JSON.stringify(bad)}`).toContain(name);
+        }
+      }
+    });
+
+    it("V1: hook.secret stays a single string; an array is rejected", () => {
+      expect(loadConfig(write(base())).hook.secret).toBe("s");
+      expect(problems({ ...base(), hook: { url: "http://h/x", secret: ["s"] } })).toContain("hook.secret");
+    });
+
+    it("V1: invalid JSON gives a ConfigError with the path and without the parser message or any secret next to the syntax error", () => {
+      const p = join(dir, "bad-secret.json");
+      writeFileSync(p, '{"control":{"secret":["OLD_SECRET","NEW_SECRET",]}}');
+      let message = "";
+      try {
+        loadConfig(p);
+      } catch (e) {
+        expect(e).toBeInstanceOf(ConfigError);
+        message = (e as ConfigError).message;
+      }
+      expect(message).toContain("invalid JSON");
+      expect(message).toContain(p);
+      expect(message).not.toContain("OLD_SECRET");
+      expect(message).not.toContain("NEW_SECRET");
+      expect(message).not.toContain("Unexpected token");
+    });
+
+    it("an unreadable file keeps the path and the error code", () => {
+      const p = join(dir, "nope2.json");
+      expect(() => loadConfig(p)).toThrow(/cannot read config file .*nope2\.json: ENOENT/);
+    });
   });
 
   describe("P5 keys", () => {

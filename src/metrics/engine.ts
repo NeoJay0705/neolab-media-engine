@@ -50,6 +50,8 @@ export interface EngineMetrics {
   readonly connectionClosed: (reason: CloseReason) => void;
   /** A response with headers sent finished or closed (not for /health/live and /health/ready). */
   readonly httpResponse: (listener: "media" | "control", code: number) => void;
+  /** One configuration reload finished (P7 design D10). */
+  readonly configReload: (result: "success" | "failure") => void;
 }
 
 const MEMORY_TYPES = { rss: "rss", heap_used: "heapUsed", heap_total: "heapTotal", external: "external", array_buffers: "arrayBuffers" } as const;
@@ -86,6 +88,8 @@ export function createEngineMetrics(src: EngineMetricSources): EngineMetrics {
   registry.collected("counter", "engine_connections_closed_total", "Closed RTMP connections that had a connectionId, by close reason.", () => [...closedByReason].map(([reason, value]) => ({ labels: { reason }, value })));
   const responses = new Map<string, { listener: string; code: string; value: number }>();
   registry.collected("counter", "engine_http_responses_total", "HTTP responses by listener and status code (health endpoints excluded).", () => [...responses.values()].map((r) => ({ labels: { listener: r.listener, code: r.code }, value: r.value })));
+  const reloads = new Map<string, number>([["success", 0], ["failure", 0]]);
+  registry.collected("counter", "engine_config_reloads_total", "Configuration reloads (SIGHUP) by result.", () => [...reloads].map(([result, value]) => ({ labels: { result }, value })));
   const bump = (m: Map<string, number>, k: string): void => void m.set(k, (m.get(k) ?? 0) + 1);
 
   registry.collected("counter", "engine_event_loop_active_seconds_total", "Event loop active time.", () => one(performance.eventLoopUtilization().active / 1000));
@@ -124,6 +128,7 @@ export function createEngineMetrics(src: EngineMetricSources): EngineMetrics {
     eventsDropped: (n) => eventsDropped.inc(n),
     eventDeliveryFailed: () => deliveryFailures.inc(),
     connectionClosed: (reason) => bump(closedByReason, reason),
+    configReload: (result) => bump(reloads, result),
     httpResponse: (listener, code) => {
       const k = `${listener} ${code}`;
       const r = responses.get(k);

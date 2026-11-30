@@ -8,6 +8,7 @@ import { ProxyParser, type ProxyResult } from "./proxy.js";
 import { NOOP_OBSERVER, type LifecycleObserver, type Snapshot } from "./lifecycle.js";
 import type { SinkFactory } from "./sink.js";
 import type { TlsMaterial } from "../tls/index.js";
+import { Credentials } from "../reload/credentials.js";
 
 export type { CloseReason, IngestInfo, MediaSink, SinkControl, SinkFactory } from "./sink.js";
 export type { LifecycleObserver, Snapshot } from "./lifecycle.js";
@@ -25,6 +26,8 @@ export interface RtmpServerOptions {
   observer?: LifecycleObserver;
   /** With `config.rtmps`: certificate and key of the RTMPS listener (design §8). */
   tls?: TlsMaterial;
+  /** Current secrets (P7 design D4); default: built from `config`. */
+  credentials?: Credentials;
   /** Called with the length of every socket `data` event (P4 design §3); absent: not counted. */
   onIngestBytes?: (n: number) => void;
   /** Called for every TCP connection closed at accept because of `rtmp.maxConnections`. */
@@ -52,6 +55,8 @@ export interface RtmpServer {
   isFull(): boolean;
   /** `rtmp.maxStreams`; undefined when unlimited. */
   maxStreams(): number | undefined;
+  /** Replaces the secure context used for every later RTMPS handshake; open TLS sockets keep theirs (P7 design D8). */
+  setSecureContext(ctx: tls.SecureContext): void;
 }
 
 const errCode = (e: Error): string => (e as NodeJS.ErrnoException).code ?? e.message;
@@ -90,6 +95,7 @@ export function createRtmpServer(opts: RtmpServerOptions): RtmpServer {
   /** Every accepted raw TCP socket of both listeners until it closes: the open-socket count (R3.7) and the teardown list. */
   const rawSockets = new Set<net.Socket>();
   const observer = opts.observer ?? NOOP_OBSERVER;
+  const credentials = opts.credentials ?? Credentials.fromConfig(opts.config);
   let draining = false;
   let hooksInFlight = 0;
   const isFull = (): boolean => rtmpCfg.maxStreams !== undefined && registry.size >= rtmpCfg.maxStreams;
@@ -106,6 +112,7 @@ export function createRtmpServer(opts: RtmpServerOptions): RtmpServer {
       observer,
       isDraining: () => draining,
       isFull,
+      hookSecret: () => credentials.current.hookSecret,
       tryAcquireHook: () => {
         if (hooksInFlight >= opts.config.hook.maxConcurrent) return false;
         hooksInFlight++;
@@ -197,7 +204,8 @@ export function createRtmpServer(opts: RtmpServerOptions): RtmpServer {
 
   const rtmps = opts.config.rtmps;
   if (rtmps !== undefined && opts.tls === undefined) throw new Error("rtmps is configured but no TLS material was given");
-  const secureContext = rtmps === undefined || opts.tls === undefined ? undefined : tls.createSecureContext({ cert: opts.tls.cert, key: opts.tls.key });
+  /** Read when each TLSSocket is created, after the PROXY header (P7 design D8). */
+  let secureContext = rtmps === undefined || opts.tls === undefined ? undefined : tls.createSecureContext({ cert: opts.tls.cert, key: opts.tls.key });
 
   /** Both listeners: the TCP limit, accounting, the PROXY header, and for RTMPS the TLS handshake (design §3.1). */
   const accept = (raw: net.Socket, secure: boolean, proxy: boolean): void => {
@@ -258,6 +266,9 @@ export function createRtmpServer(opts: RtmpServerOptions): RtmpServer {
     connectionCount: () => registry.size,
     isFull,
     maxStreams: () => rtmpCfg.maxStreams,
+    setSecureContext(ctx) {
+      secureContext = ctx;
+    },
     async listen() {
       const port = await listenOn(server, opts.config.rtmp.host, opts.config.rtmp.port, "rtmp");
       if (tlsServer === undefined || rtmps === undefined) return { port };

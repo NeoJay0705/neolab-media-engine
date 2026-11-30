@@ -71,6 +71,8 @@ export interface ConnectionDeps {
   isDraining: () => boolean;
   /** True when the stream count is at the maximum (a publish must be rejected before the hook). */
   isFull: () => boolean;
+  /** Current `hook.secret`, read for every hook call. */
+  hookSecret: () => string;
   /** Takes one admission hook slot; false when `hook.maxConcurrent` calls are in flight. */
   tryAcquireHook: () => boolean;
   /** Gives the slot back; the connection calls it exactly once per successful acquire. */
@@ -485,7 +487,7 @@ export class RtmpConnection {
     this.socket.pause();
     const hookStart = performance.now();
     void callHook(
-      this.cfg.hook,
+      { ...this.cfg.hook, secret: this.deps.hookSecret() }, // read at use time (P7 design D4)
       { connectionId, nodeId: this.deps.nodeId, bootId: this.deps.bootId, app, streamKey, remoteAddress: this.remoteAddress },
       this.hookAbort.signal,
     )

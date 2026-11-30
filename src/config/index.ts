@@ -37,11 +37,13 @@ export interface RtmpsConfig extends TlsConfig {
 export interface ControlConfig {
   readonly host: string;
   readonly port: number;
-  readonly secret: string;
+  /** One or more accepted bearer values (R9.7: several during a rotation). */
+  readonly secret: readonly string[];
 }
 
 export interface MetadataConfig {
-  readonly secret: string;
+  /** One or more accepted bearer values (R9.7). */
+  readonly secret: readonly string[];
   /** Batch is written when it holds this many messages (N). */
   readonly batchMaxMessages: number;
   /** ... or this long after the first queued message (T). */
@@ -77,8 +79,8 @@ export interface HookConfig {
 export interface HttpConfig {
   readonly host: string;
   readonly port: number;
-  /** Absent: Shield credential check disabled. */
-  readonly shieldSecret?: string;
+  /** One or more accepted bearer values (R9.7). Absent: Shield credential check disabled. */
+  readonly shieldSecret?: readonly string[];
   /** Absent: cleartext. */
   readonly tls?: TlsConfig;
 }
@@ -142,11 +144,18 @@ const NODE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** Reads a JSON config file, applies defaults, validates, returns a deeply frozen object. */
 export function loadConfig(path: string): Config {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    throw new ConfigError([`cannot read config file ${path}: ${(e as NodeJS.ErrnoException).code ?? "read error"}`]);
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch (e) {
-    throw new ConfigError([`cannot read config file ${path}: ${(e as Error).message}`]);
+    raw = JSON.parse(text);
+  } catch {
+    // The parser's message quotes the input near the error, which can be a secret (P7 design D7, F4).
+    throw new ConfigError([`invalid JSON in config file ${path}`]);
   }
   return parseConfig(raw);
 }
@@ -206,6 +215,20 @@ export function parseConfig(raw: unknown): Config {
       return def ?? "";
     }
     return v;
+  };
+
+  /** A non-empty string or a non-empty array of non-empty strings (P7 design D2). */
+  const secrets = (o: Obj, sec: string, key: string): readonly string[] => {
+    const v = o[key];
+    const f = `${sec}.${key}`;
+    if (v === undefined) {
+      problems.push(`${f}: required`);
+      return [];
+    }
+    if (typeof v === "string" && v !== "") return Object.freeze([v]);
+    if (Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x !== "")) return Object.freeze([...(v as string[])]);
+    problems.push(`${f}: must be a non-empty string or a non-empty array of non-empty strings`);
+    return [];
   };
 
   const int = (o: Obj, sec: string, key: string, def: number, min: number, max = Infinity): number => {
@@ -305,7 +328,7 @@ export function parseConfig(raw: unknown): Config {
   const http: HttpConfig = {
     host: str(ht, "http", "host", "0.0.0.0"),
     port: int(ht, "http", "port", 8080, 0, 65535),
-    ...(ht.shieldSecret === undefined ? {} : { shieldSecret: str(ht, "http", "shieldSecret", undefined) }),
+    ...(ht.shieldSecret === undefined ? {} : { shieldSecret: secrets(ht, "http", "shieldSecret") }),
     ...(httpTls === undefined ? {} : { tls: Object.freeze({ certPath: httpTls.certPath, keyPath: httpTls.keyPath }) }),
   };
 
@@ -355,11 +378,11 @@ export function parseConfig(raw: unknown): Config {
   const control: ControlConfig = {
     host: str(c, "control", "host", "0.0.0.0"),
     port: int(c, "control", "port", 8090, 0, 65535),
-    secret: raw.control === undefined ? "" : str(c, "control", "secret", undefined),
+    secret: raw.control === undefined ? [] : secrets(c, "control", "secret"),
   };
   const m = requiredSection("metadata", ["secret", "batchMaxMessages", "batchMaxWaitMs", "noProgressTimeoutMs", "heartbeatIntervalMs"]);
   const metadata: MetadataConfig = {
-    secret: raw.metadata === undefined ? "" : str(m, "metadata", "secret", undefined),
+    secret: raw.metadata === undefined ? [] : secrets(m, "metadata", "secret"),
     batchMaxMessages: int(m, "metadata", "batchMaxMessages", 100, 1, 10000),
     batchMaxWaitMs: int(m, "metadata", "batchMaxWaitMs", 1, 1, 60000),
     noProgressTimeoutMs: int(m, "metadata", "noProgressTimeoutMs", 30000, 1000, MAX_TIMER_MS),

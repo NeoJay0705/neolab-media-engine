@@ -11,6 +11,7 @@ import type { Logger } from "../log/index.js";
 import type { EngineMetrics, MediaKind } from "../metrics/engine.js";
 import { performance } from "node:perf_hooks";
 import type { TlsMaterial } from "../tls/index.js";
+import { Credentials } from "../reload/credentials.js";
 
 /*
  * HTTP layer (design §6.3, §6.5). Spec: draft-pantos-hls-rfc8216bis-22 §6.2.5.2:
@@ -29,6 +30,8 @@ export interface HttpServerOptions {
   store: HlsStore;
   /** Serve HTTPS (HTTP/1.1) with this material instead of cleartext HTTP (design §7). */
   tls?: TlsMaterial;
+  /** Current secrets, read per request (P7 design D4); default: built from `config`. */
+  credentials?: Credentials;
   /** Output bytes and request durations (P4 design §3); absent: not measured. */
   metrics?: Pick<EngineMetrics, "outputBytes" | "mediaRequest" | "httpResponse">;
 }
@@ -38,6 +41,8 @@ export interface HttpServer {
   close(): Promise<void>;
   /** Number of requests currently held. */
   heldRequests(): number;
+  /** Replaces the certificate and key presented by later TLS handshakes; open connections keep theirs (P7 design D8). Throws for a cleartext server. */
+  setTls(material: TlsMaterial): void;
 }
 
 const PLAYLIST_TYPE = "application/vnd.apple.mpegurl";
@@ -165,7 +170,8 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
   };
 
   // Shield credential (design §7): checked before the method and the route.
-  const shieldOk = config.http.shieldSecret === undefined ? undefined : bearerCheck(config.http.shieldSecret);
+  // Read per request (P7 design D4); the check's on/off state never changes at runtime (design D5).
+  const credentials = opts.credentials ?? Credentials.fromConfig(config);
 
   const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
     let kind: MediaKind = "other";
@@ -190,7 +196,8 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       res.once("close", count);
     }
     try {
-      if (shieldOk !== undefined && !shieldOk(req.headers.authorization)) return sendError(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });
+      const shield = credentials.current.shieldSecrets;
+      if (shield !== undefined && !bearerCheck(shield)(req.headers.authorization)) return sendError(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });
       if (req.method !== "GET") return sendError(res, 405, "method not allowed", { Allow: "GET" });
       let url: URL;
       try {
@@ -250,5 +257,9 @@ export function createHttpServer(opts: HttpServerOptions): HttpServer {
       });
     },
     heldRequests: () => waiters.size,
+    setTls(material) {
+      if (config.http.tls === undefined) throw new Error("http.tls is not configured");
+      (server as unknown as https.Server).setSecureContext({ cert: material.cert, key: material.key });
+    },
   };
 }

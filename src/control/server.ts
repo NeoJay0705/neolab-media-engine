@@ -8,6 +8,7 @@ import type { EngineMetrics } from "../metrics/engine.js";
 import { performance } from "node:perf_hooks";
 import { MAX_SUBSCRIBE_BODY_BYTES, type MetadataHub } from "../metadata/index.js";
 import type { RtmpServer } from "../rtmp/server.js";
+import { Credentials } from "../reload/credentials.js";
 
 /*
  * Control listener (design §5): health endpoints (no authentication), the control API (bearer control.secret) and the
@@ -53,6 +54,8 @@ export interface ControlServerOptions {
   rtmp: Pick<RtmpServer, "list" | "get" | "terminate" | "isFull">;
   drain: DrainState;
   metadata: Pick<MetadataHub, "handleSubscribe">;
+  /** Current secrets, read per request (P7 design D4); default: built from `config`. */
+  credentials?: Credentials;
   /** Request durations (P4 design §3); absent: not measured. */
   metrics?: Pick<EngineMetrics, "controlRequest" | "httpResponse">;
 }
@@ -114,8 +117,7 @@ function pathnameOf(req: http.IncomingMessage): string | null {
 
 export function createControlServer(opts: ControlServerOptions): ControlServer {
   const { config, nodeId, bootId, logger, rtmp, drain, metadata } = opts;
-  const authorizedControl = bearerCheck(config.control.secret);
-  const authorizedMetadata = bearerCheck(config.metadata.secret);
+  const credentials = opts.credentials ?? Credentials.fromConfig(config);
 
   const idOf = (raw: string): string => {
     try {
@@ -186,8 +188,8 @@ export function createControlServer(opts: ControlServerOptions): ControlServer {
       return rtmp.isFull() ? error(res, 503, "full") : send(res, 200, { status: "ready" });
     }
     const subscribe = pathname === SUBSCRIBE_PATH;
-    const authorized = subscribe ? authorizedMetadata : authorizedControl;
-    if (!authorized(req.headers.authorization)) return error(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });
+    const secrets = subscribe ? credentials.current.metadataSecrets : credentials.current.controlSecrets;
+    if (!bearerCheck(secrets)(req.headers.authorization)) return error(res, 401, "unauthorized", { "WWW-Authenticate": "Bearer" });
     const len = req.headers["content-length"];
     if (len !== undefined && Number(len) > (subscribe ? MAX_SUBSCRIBE_BODY_BYTES : MAX_BODY_BYTES)) return error(res, 413, "payload_too_large", { Connection: "close" });
     if (pathname === null) return error(res, 400, "bad_request");

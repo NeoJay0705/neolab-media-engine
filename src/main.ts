@@ -9,6 +9,8 @@ import { createEngineMetrics } from "./metrics/engine.js";
 import { createMetricsServer } from "./metrics/server.js";
 import { createMediaPipeline } from "./media/pipeline.js";
 import { MetadataHub } from "./metadata/index.js";
+import { createReloader } from "./reload/index.js";
+import { Credentials } from "./reload/credentials.js";
 import { createRtmpServer } from "./rtmp/server.js";
 import { loadAllTls } from "./tls/index.js";
 
@@ -18,13 +20,14 @@ function configPathFromArgv(argv: readonly string[]): string | undefined {
   return v === undefined || v.startsWith("--") ? undefined : v;
 }
 
-async function run(config: Config): Promise<void> {
+async function run(config: Config, configPath: string): Promise<void> {
   const logger = createLogger(undefined, undefined, config.log.level);
   const bootId = newBootId();
   logger.info("engine starting", { nodeId: config.nodeId, bootId });
 
   // Design §2, §4.1 step 1: all TLS material is read and parsed before anything starts; failure exits with code 1.
   const tls = loadAllTls(config);
+  const credentials = Credentials.fromConfig(config);
   if (config.http.shieldSecret === undefined) logger.warn("http.shieldSecret is not set: the Shield credential check is disabled");
 
   // P4 design §3, §4: absent when disabled, so the hot paths pay nothing.
@@ -32,17 +35,18 @@ async function run(config: Config): Promise<void> {
     ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics(), maxStreams: () => rtmp.maxStreams() })
     : undefined;
   // Design §4.1: node_up is queued first (seq 1); the sender starts only after every listener is bound.
-  const events = new EventSender(config.events, { nodeId: config.nodeId, bootId, secret: config.hook.secret, logger, ...(metrics === undefined ? {} : { onDropped: metrics.eventsDropped, onDeliveryFailed: metrics.eventDeliveryFailed }) });
+  const events = new EventSender(config.events, { nodeId: config.nodeId, bootId, secret: () => credentials.current.hookSecret, logger, ...(metrics === undefined ? {} : { onDropped: metrics.eventsDropped, onDeliveryFailed: metrics.eventDeliveryFailed }) });
   events.nodeUp({ media: config.advertise.mediaUrl, control: config.advertise.controlUrl, metadata: new URL("/v1/metadata/subscribe", config.advertise.controlUrl).href });
 
   const store = new HlsStore({ hls: config.hls, logger });
   // P3 design §6: the hub observes the store before any listener starts.
   const metadata = new MetadataHub({ nodeId: config.nodeId, bootId, metadata: config.metadata, store, logger });
   store.setObserver(metadata);
-  const http = createHttpServer({ config, logger, store, ...(metrics === undefined ? {} : { metrics }), ...(tls.http === undefined ? {} : { tls: tls.http }) });
+  const http = createHttpServer({ config, logger, store, credentials, ...(metrics === undefined ? {} : { metrics }), ...(tls.http === undefined ? {} : { tls: tls.http }) });
   const drain = new DrainState((mode) => rtmp.setDraining(mode !== null));
   const rtmp = createRtmpServer({
     config,
+    credentials,
     nodeId: config.nodeId,
     bootId,
     logger,
@@ -60,8 +64,12 @@ async function run(config: Config): Promise<void> {
       },
     },
   });
-  const control = createControlServer({ config, nodeId: config.nodeId, bootId, logger, rtmp, drain, metadata, ...(metrics === undefined ? {} : { metrics }) });
+  const control = createControlServer({ config, credentials, nodeId: config.nodeId, bootId, logger, rtmp, drain, metadata, ...(metrics === undefined ? {} : { metrics }) });
   const metricsServer = metrics === undefined ? undefined : createMetricsServer({ config: config.metrics, logger, registry: metrics.registry });
+
+  // P7 design D1: installed before the first listener binds (nothing above awaits). The reload runs synchronously.
+  const reloader = createReloader({ config, credentials, http, rtmp, logger, ...(metrics === undefined ? {} : { onResult: metrics.configReload }) });
+  process.on("SIGHUP", () => void reloader.reload(configPath));
 
   const h = await http.listen();
   logger.info("http listening", { host: h.host, port: h.port });
@@ -135,7 +143,7 @@ try {
   }
   throw e;
 }
-run(config).catch((e: unknown) => {
+run(config, path).catch((e: unknown) => {
   process.stderr.write(`error: ${e instanceof Error ? e.message : String(e)}\n`);
   process.exit(1);
 });

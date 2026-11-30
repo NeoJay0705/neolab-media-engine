@@ -86,6 +86,7 @@ describe("V2: exposition", () => {
     m.httpResponse("media", 503);
     m.httpResponse("control", 401);
     m.httpResponse("control", 401);
+    m.configReload("failure");
     const p = parseProm(m.registry.render());
     expect([...p.families].map(([n, f]) => `${n}:${f.type}`)).toEqual([
       "engine_rtmp_connections:gauge",
@@ -100,6 +101,7 @@ describe("V2: exposition", () => {
       "engine_event_delivery_failures_total:counter",
       "engine_connections_closed_total:counter",
       "engine_http_responses_total:counter",
+      "engine_config_reloads_total:counter",
       "engine_event_loop_active_seconds_total:counter",
       "engine_event_loop_idle_seconds_total:counter",
       "engine_process_cpu_seconds_total:counter",
@@ -122,6 +124,8 @@ describe("V2: exposition", () => {
     expect(p.get("engine_connections_closed_total", { reason: "disconnected" })).toBe(2);
     expect(p.get("engine_http_responses_total", { listener: "media", code: "503" })).toBe(1);
     expect(p.get("engine_http_responses_total", { listener: "control", code: "401" })).toBe(2);
+    expect(p.get("engine_config_reloads_total", { result: "failure" })).toBe(1);
+    expect(p.get("engine_config_reloads_total", { result: "success" })).toBe(0);
     expect(parseProm(createEngineMetrics({ connections: () => 0, drainMode: () => null, subscriptions: () => [] }).registry.render()).select("engine_rtmp_max_streams")).toEqual([]);
     expect(p.get("engine_ingest_bytes_total")).toBe(123);
     expect(p.get("engine_output_bytes_total")).toBe(7);

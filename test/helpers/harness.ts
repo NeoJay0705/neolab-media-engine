@@ -180,6 +180,8 @@ export interface PublishOptions {
   gop?: number;
   videoCodec?: string[];
   audioCodec?: string[];
+  /** Publish over `rtmps://` (the certificate is not verified). */
+  rtmps?: boolean;
 }
 
 export function spawnFfmpeg(port: number, key: string, extra: string[] = [], o: PublishOptions = {}): Ffmpeg {
@@ -190,7 +192,8 @@ export function spawnFfmpeg(port: number, key: string, extra: string[] = [], o: 
     ...extra,
     ...(o.videoCodec ?? ["-c:v", "libx264", "-preset", "ultrafast", "-g", String(o.gop ?? 60), "-sc_threshold", "0"]),
     ...(o.audioCodec ?? ["-c:a", "aac"]),
-    "-f", "flv", `rtmp://127.0.0.1:${port}/live/${key}`,
+    ...(o.rtmps === true ? ["-tls_verify", "0"] : []),
+    "-f", "flv", `${o.rtmps === true ? "rtmps" : "rtmp"}://127.0.0.1:${port}/live/${key}`,
   ];
   const proc = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
   children.add(proc);
