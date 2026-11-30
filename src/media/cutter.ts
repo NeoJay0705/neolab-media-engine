@@ -80,7 +80,7 @@ export class Cutter {
   /** Returns "segment_too_long" when the open segment would exceed the maximum duration. */
   pushVideo(f: VideoSample): "segment_too_long" | undefined {
     const seg = this.seg;
-    const part = this.part;
+    let part = this.part;
     const p = this.heldV;
     if (!seg || !part || !p) return undefined;
     const sinceSegment = f.dts - seg.startDts;
@@ -97,6 +97,18 @@ export class Cutter {
     // must be <= TARGETDURATION).
     if (sinceSegment > this.cfg.maxSegmentTicks || (!closing && sinceSegment + frameDuration > this.cfg.maxSegmentTicks)) {
       return "segment_too_long";
+    }
+
+    // Variable frame gaps: the prediction made when p arrived assumed a smaller p -> f gap. If adding p would end the
+    // part past PART-TARGET, close the part before p instead (when it then still lasts 85 % of PART-TARGET, or is
+    // INDEPENDENT), so that the part never exceeds PART-TARGET.
+    if (part.video.length >= 1 && gap <= this.cfg.partTargetTicks && f.dts - part.startDts > this.cfg.partTargetTicks) {
+      if (p.dts - part.startDts >= 0.85 * this.cfg.partTargetTicks || part.independent) {
+        const carry = this.closePart(p.dts, false);
+        const index = part.index + 1;
+        part = this.part = { index, startDts: p.dts, independent: p.keyframe, video: [], audio: carry };
+        this.out.hint({ msn: seg.msn, index });
+      }
     }
 
     p.duration = gap;

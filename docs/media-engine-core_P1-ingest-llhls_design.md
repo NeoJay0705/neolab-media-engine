@@ -143,6 +143,7 @@ Video frames before the first keyframe are dropped.
   - Sample timestamps are kept true: the timeline and A/V sync stay correct. The part containing the gap is published with its real duration, even if that exceeds `PART-TARGET`.
   - This is a deliberate, logged exception: correct media timing is preferred over the tag limit in that rare case.
   - Under normal frame cadence, parts satisfy the HLS spec Part Target rules.
+  - (P8) Variable frame gaps could end a part past `PART-TARGET` (found on iOS); the part is then closed before the last frame. See `media-engine-core_P8-part-target_design.md`.
 - **Maximum segment duration:**
   - The default is 12 s, giving `EXT-X-TARGETDURATION:12`. This accepts the OBS default GOP of 250 frames at ≥ 20.9 fps (O7, T3).
   - It is checked on every arriving video frame: if the open segment would exceed it, the connection closes immediately with `protocol_error`, without waiting for a keyframe.
