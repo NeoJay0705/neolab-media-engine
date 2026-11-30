@@ -440,7 +440,15 @@ export class RtmpConnection {
       0,
       "_result",
       txn,
-      { fmsVer: "FMS/3,0,1,123", capabilities: 31 },
+      {
+        fmsVer: "FMS/3,0,1,123",
+        capabilities: 31,
+        // E-RTMP (R3.20, design P9 D6): ModEx is parsed; every FourCC listed can be forwarded (4 = CanForward).
+        // The client's fourCcList / *FourCcInfoMap / capsEx on connect are accepted and ignored.
+        capsEx: 4,
+        videoFourCcInfoMap: { avc1: 4, hvc1: 4, av01: 4 },
+        audioFourCcInfoMap: { mp4a: 4 },
+      },
       {
         level: "status",
         code: "NetConnection.Connect.Success",

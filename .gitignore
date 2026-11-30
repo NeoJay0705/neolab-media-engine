@@ -13,3 +13,4 @@ examples/hook-server/allow.json
 *.mp4
 *.m4s
 *.m3u8
+!test/fixtures/*.flv

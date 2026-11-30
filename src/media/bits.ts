@@ -10,6 +10,12 @@ export class BitReader {
     return this.buf.length * 8 - this.pos;
   }
 
+  /** Skips `n` bits (throws when fewer remain). */
+  skip(n: number): void {
+    if (n < 0 || this.remaining() < n) throw new MediaError("malformed_tag");
+    this.pos += n;
+  }
+
   bit(): number {
     const byte = this.pos >> 3;
     if (byte >= this.buf.length) throw new MediaError("malformed_tag");
@@ -37,5 +43,14 @@ export class BitReader {
   se(): number {
     const k = this.ue();
     return k % 2 === 1 ? (k + 1) / 2 : -(k / 2);
+  }
+
+  /** AV1 variable-length code uvlc() (AV1 spec 4.10.3). */
+  uvlc(): number {
+    let leadingZeros = 0;
+    while (this.bit() === 0) {
+      if (++leadingZeros >= 32) return 2 ** 32 - 1;
+    }
+    return this.u(leadingZeros) + 2 ** leadingZeros - 1;
   }
 }

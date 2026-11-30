@@ -2,7 +2,7 @@ import type { Config } from "../config/index.js";
 import type { Logger } from "../log/index.js";
 import type { CloseReason, MediaSink, SinkControl } from "../rtmp/sink.js";
 import { type AacConfig } from "./aac.js";
-import { type AvcConfig } from "./avc.js";
+import { type VideoConfig } from "./avc.js";
 import { Cutter } from "./cutter.js";
 import { MediaError } from "./errors.js";
 import { buildInit, buildPart, VIDEO_TIMESCALE } from "./fmp4.js";
@@ -21,10 +21,13 @@ export interface InitInfo {
   sampleRate: number;
 }
 
-/** "avc1.PPCCLL" (profile, compatibility, level from the avcC, two lowercase hex digits each) + "mp4a.40.<objectType>". */
-export function codecString(avc: Pick<AvcConfig, "raw">, aac: Pick<AacConfig, "objectType" | "sbr" | "ps">): string {
+/**
+ * "<video codec string>,mp4a.40.<objectType>". The video part is the configuration's `codecString`; without one (an
+ * avcC only) it is "avc1.PPCCLL" (profile, compatibility, level from the avcC, two lowercase hex digits each).
+ */
+export function codecString(video: Pick<VideoConfig, "raw"> & Partial<Pick<VideoConfig, "codecString">>, aac: Pick<AacConfig, "objectType" | "sbr" | "ps">): string {
   const audioType = aac.ps ? 29 : aac.sbr ? 5 : aac.objectType;
-  return `avc1.${avc.raw.subarray(1, 4).toString("hex")},mp4a.40.${audioType}`;
+  return `${video.codecString ?? `avc1.${video.raw.subarray(1, 4).toString("hex")}`},mp4a.40.${audioType}`;
 }
 
 export interface PipelineOutput {
@@ -113,7 +116,7 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Media
   /** Output time of the last video frame given to the cutter, and (kept while pending) of the last flushed one (D9). */
   let lastPushedVideoOutMs = 0;
   let lastFlushedVideoOutMs = 0;
-  let video: AvcConfig | null = null;
+  let video: VideoConfig | null = null;
   let audio: AacConfig | null = null;
   let initVersion = 0;
   let moofSequence = 0;
@@ -232,10 +235,10 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Media
   };
 
   const onVideoTag = (ts: number, payload: Buffer): void => {
-    const tag = parseVideoTag(payload, video?.nalLengthSize);
+    const tag = parseVideoTag(payload, video ?? undefined);
     if (tag.kind === "ignore") return; // config and ignored tags never reach the timeline (R3.11)
     if (tag.kind === "config") {
-      const changed = !sameBytes(video?.raw ?? null, tag.config.raw);
+      const changed = video?.codec !== tag.config.codec || !sameBytes(video?.raw ?? null, tag.config.raw);
       if (!changed) return;
       video = tag.config;
       onConfigChanged();
@@ -292,6 +295,7 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Media
       }
       return;
     }
+    if (tag.kind === "ignore") return; // enhanced SequenceEnd / MultichannelConfig: never reaches the timeline
     const t = timeline.map("audio", ts);
     if (t.kind === "jump") onJump();
     if (!cutter.open) return; // before the first segment, or pending

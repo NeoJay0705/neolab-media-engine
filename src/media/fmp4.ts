@@ -1,5 +1,5 @@
 import { type AacConfig } from "./aac.js";
-import type { AvcConfig } from "./avc.js";
+import type { VideoCodec, VideoConfig } from "./avc.js";
 
 export const VIDEO_TIMESCALE = 90000;
 export const MOVIE_TIMESCALE = 1000;
@@ -122,9 +122,21 @@ function trakCommon(trackId: number, timescale: number, video: boolean, width: n
   return box("trak", tkhd, box("mdia", mdhd, hdlr, box("minf", mediaHeader, dinf, stbl)));
 }
 
-/** ftyp + moov for one video (track 1, avc1) and one audio (track 2, mp4a) track (design §5.3). */
-export function buildInit(video: AvcConfig, audio: AacConfig): Buffer {
-  const ftyp = box("ftyp", Buffer.from("iso6", "latin1"), u32(1), Buffer.from("iso6isomavc1mp41", "latin1"));
+/** What buildInit needs of a video configuration; `codec` defaults to "avc1". */
+export type VideoInit = Pick<VideoConfig, "raw" | "width" | "height"> & { codec?: VideoCodec };
+
+/** Sample entry type and configuration box per codec (ISO/IEC 14496-15, AV1-ISOBMFF). */
+const SAMPLE_ENTRY: Readonly<Record<VideoCodec, { entry: string; config: string }>> = {
+  avc1: { entry: "avc1", config: "avcC" },
+  hvc1: { entry: "hvc1", config: "hvcC" },
+  av01: { entry: "av01", config: "av1C" },
+};
+
+/** ftyp + moov for one video (track 1: avc1, hvc1 or av01) and one audio (track 2, mp4a) track (design §5.3, P9 D4). */
+export function buildInit(video: VideoInit, audio: AacConfig): Buffer {
+  const codec = video.codec ?? "avc1";
+  const sample = SAMPLE_ENTRY[codec];
+  const ftyp = box("ftyp", Buffer.from("iso6", "latin1"), u32(1), Buffer.from(`iso6isom${codec}mp41`, "latin1"));
   const mvhd = fullBox(
     "mvhd",
     0,
@@ -137,8 +149,8 @@ export function buildInit(video: AvcConfig, audio: AacConfig): Buffer {
     zeros(24),
     u32(3),
   );
-  const avc1 = box(
-    "avc1",
+  const videoEntry = box(
+    sample.entry,
     zeros(6),
     u16(1),
     zeros(16),
@@ -149,7 +161,7 @@ export function buildInit(video: AvcConfig, audio: AacConfig): Buffer {
     zeros(32),
     u16(0x0018),
     u16(0xffff),
-    box("avcC", video.raw),
+    box(sample.config, video.raw),
   );
   const mp4a = box(
     "mp4a",
@@ -167,7 +179,7 @@ export function buildInit(video: AvcConfig, audio: AacConfig): Buffer {
   const moov = box(
     "moov",
     mvhd,
-    trakCommon(VIDEO_TRACK_ID, VIDEO_TIMESCALE, true, video.width, video.height, avc1),
+    trakCommon(VIDEO_TRACK_ID, VIDEO_TIMESCALE, true, video.width, video.height, videoEntry),
     trakCommon(AUDIO_TRACK_ID, audio.sampleRate, false, 0, 0, mp4a),
     box("mvex", trex(VIDEO_TRACK_ID), trex(AUDIO_TRACK_ID)),
   );

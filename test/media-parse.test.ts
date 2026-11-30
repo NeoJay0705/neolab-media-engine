@@ -41,8 +41,8 @@ describe("V10 media-level protocol errors", () => {
   it("unsupported video codec id", () => {
     expect(failing((s) => s.onVideo(0, Buffer.from([0x12, 1, 0, 0, 0, 0])))).toEqual(["unsupported_video_codec"]);
   });
-  it("Enhanced-RTMP IsExHeader", () => {
-    expect(failing((s) => s.onVideo(0, Buffer.from([0x91, 0x68, 0x76, 0x63, 0x31])))).toEqual(["enhanced_rtmp_unsupported"]);
+  it("Enhanced-RTMP IsExHeader is parsed since P9a (design D1); a truncated hvc1 CodedFrames packet is malformed", () => {
+    expect(failing((s) => s.onVideo(0, Buffer.from([0x91, 0x68, 0x76, 0x63, 0x31])))).toEqual(["malformed_tag"]);
   });
   it("unsupported audio format", () => {
     expect(failing((s) => s.onAudio(0, Buffer.from([0x2f, 0x00, 0x01])))).toEqual(["unsupported_audio_codec"]);
