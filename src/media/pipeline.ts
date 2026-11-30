@@ -1,4 +1,4 @@
-import type { Config } from "../config/index.js";
+import type { Config, TranscodeConfig } from "../config/index.js";
 import type { RenditionFactory, RenditionOutput } from "../hls/store.js";
 import type { Logger } from "../log/index.js";
 import type { CloseReason, MediaSink, SinkControl } from "../rtmp/sink.js";
@@ -7,9 +7,12 @@ import { type VideoConfig } from "./avc.js";
 import { MediaError } from "./errors.js";
 import { VIDEO_TIMESCALE } from "./fmp4.js";
 import { parseAudioMessage, parseVideoMessage, type AudioTag, type VideoTag } from "./flv.js";
+import { sameSourceAudio, synthesizeOpusHead, type SourceAudioConfig } from "./srcaudio.js";
 import { RenditionPipeline, SharedAudio, type PipelineOutput } from "./rendition.js";
 import { Scheduler, type SchedulerCommand } from "./scheduler.js";
 import { Timeline } from "./timeline.js";
+import { planHasWork, planTranscode, planUnits, type PlanSource } from "../transcode/plan.js";
+import type { LadderEntry, TranscodeLease, Transcoder, TranscoderFactory } from "../transcode/types.js";
 
 export { codecString, measuredFrameRate, type InitInfo, type PipelineOutput } from "./rendition.js";
 
@@ -23,6 +26,20 @@ export interface PipelineDeps {
    * are not output.
    */
   addRendition?: RenditionFactory;
+  /**
+   * P9 D19/D20 T2: absent (bare pipelines in unit tests): no plan, no capacity check, no transcoder. Present: at the first
+   * primary keyframe with both configurations the plan is made, the lease is resized to its units (an increase that does not
+   * fit closes the connection with `limit_exceeded` / `transcode_capacity`) and, when the plan has work, `factory` is called.
+   * With `config.encoder` `none` (or absent), non-AAC source audio (Opus, FLAC, AC-3) is a `protocol_error` (R3.18, D18).
+   */
+  transcode?: {
+    connectionId: string;
+    streamId: string;
+    config: TranscodeConfig;
+    ladder: readonly LadderEntry[];
+    lease: TranscodeLease;
+    factory: TranscoderFactory;
+  };
   /** Wall clock in epoch ms (for EXT-X-PROGRAM-DATE-TIME). */
   now?: () => number;
   /** R3.12: a backward step up to this is corrected. Default 100 (config `rtmp.timestampToleranceMs`). */
@@ -47,7 +64,7 @@ export interface PipelineSink extends MediaSink {
  * gap segment of no length. A segment is passed on with its first part only, so such a segment never reaches the output
  * (the playlist of the removed rendition would end with a zero-length segment).
  */
-function announceWithFirstPart(out: RenditionOutput): RenditionOutput {
+export function announceWithFirstPart(out: RenditionOutput): RenditionOutput {
   let held: Parameters<PipelineOutput["segmentStart"]>[0] | null = null;
   const release = (): void => {
     if (held === null) return;
@@ -111,8 +128,22 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Pipel
   const maxSegmentTicks = deps.hls.maxSegmentDurationSec * VIDEO_TIMESCALE;
 
   let video: VideoConfig | null = null;
+  /** The AAC configuration of the shared audio: the source's, or (transcoded audio, D18) the one FFmpeg's AAC output reported. */
   let audio: AacConfig | null = null;
-  const scheduler = new Scheduler({ partTargetTicks, segmentTargetTicks, maxSegmentTicks, now, canStart: () => video !== null && audio !== null });
+  /** Non-AAC source audio (D18): the configuration the transcoder's input track needs. */
+  let srcAudio: SourceAudioConfig | null = null;
+  /** The channel count of the last MultichannelConfig packet (an empty Opus SequenceStart uses it). */
+  let mcChannels: number | undefined;
+  /** R3.18: Opus, FLAC and AC-3 are accepted only when they can be transcoded. */
+  const audioTranscodeEnabled = deps.transcode !== undefined && deps.transcode.config.encoder !== "none";
+  /** The T2 decision: the source audio is transcoded to AAC (`null` before T2). */
+  let transcodeAudio: boolean | null = null;
+  /**
+   * Transcoded audio: the source audio configuration changed and the new session's AAC configuration has not arrived yet. No
+   * segment starts meanwhile, so the segment that follows the discontinuity builds its init with the new configuration (D9).
+   */
+  let aacAwait = false;
+  const scheduler = new Scheduler({ partTargetTicks, segmentTargetTicks, maxSegmentTicks, now, canStart: () => video !== null && audio !== null && !aacAwait });
   const sharedAudio = new SharedAudio("source");
   /** First segment after a jump: drop stale audio (design §3.2). */
   let dropStale = false;
@@ -159,6 +190,7 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Pipel
   const onConfigChanged = (): void => {
     primary.setConfigs(video, audio);
     for (const st of tracks.values()) st.follower?.setConfigs(st.video, audio);
+    if (transcoder !== undefined && video !== null && (audio !== null || transcodeAudio === true)) transcoder.sourceConfig?.(video, transcodeAudio === true ? null : audio); // before the discontinuity's `end`
     scheduler.sourceDiscontinuity("config");
   };
 
@@ -177,6 +209,53 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Pipel
       if (e instanceof MediaError) fail(e.detail);
       else throw e;
     }
+  };
+
+  // ---- T2: plan, capacity, transcoder (P9 D19, D20) ----
+  let planned = false;
+  let transcoder: Transcoder | undefined;
+  /** Runs once at the first primary keyframe (the point where the first segment would start). False: the connection is being closed. */
+  const runT2 = (t: NonNullable<PipelineDeps["transcode"]>, v: VideoConfig, a: AacConfig | null): boolean => {
+    planned = true;
+    const source: PlanSource = {
+      width: v.width,
+      height: v.height,
+      videoCodec: v.codec,
+      audioCodec: srcAudio?.codec ?? "aac",
+      multitrack,
+      h264Tracks: [...tracks.values()].flatMap((st) => (!st.removed && st.video?.codec === "avc1" ? [{ width: st.video.width, height: st.video.height }] : [])),
+    };
+    const plan = planTranscode(t.ladder, source, { compatBitrateKbps: t.config.compatBitrateKbps, audioBitrateKbps: t.config.audioBitrateKbps });
+    const units = planUnits(plan);
+    if (!t.lease.resize(units)) {
+      dead = true; // no more input is processed; the close below ends the pipeline
+      logger.warn("transcode capacity exceeded at T2", { need: units, held: t.lease.units });
+      ctl.limitExceeded("transcode_capacity");
+      return false;
+    }
+    transcodeAudio = plan.audio.transcode;
+    if (transcodeAudio) sharedAudio.mode = "transcoded"; // before the first segment: the AAC configuration comes from FFmpeg
+    if (!planHasWork(plan)) return true;
+    const cutter = { partTargetTicks, segmentTargetTicks, maxSegmentTicks };
+    transcoder = t.factory({
+      connectionId: t.connectionId,
+      streamId: t.streamId,
+      logger,
+      config: t.config,
+      plan,
+      source: { video: v, audio: a, ...(srcAudio === null || !transcodeAudio ? {} : { audioSource: srcAudio }) },
+      lease: t.lease,
+      addRendition: deps.addRendition,
+      scheduler: { subscribe: (l) => scheduler.subscribe(l, true), requestDiscontinuity: () => scheduler.requestDiscontinuity() },
+      sharedAudio,
+      audio: { config: onAacOutputConfig, frame: onAacOutputFrame },
+      cutter,
+      createFollower: ({ output, onMisaligned }) => {
+        const follower = new RenditionPipeline({ cfg: cutter, logger, output, audio: sharedAudio, delayed: true, reportDiscBefore: true, ...(onMisaligned === undefined ? {} : { onMisaligned }) });
+        return { follower, unsubscribe: scheduler.subscribe((c) => follower.command(c)) };
+      },
+    });
+    return true;
   };
 
   // ---- extra video tracks (P9 D11) ----
@@ -285,13 +364,23 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Pipel
 
   const onPrimaryFrame = (t: ReturnType<Timeline["map"]>, tag: Extract<VideoTag, { kind: "frame" }>): void => {
     if (t.kind === "jump") onJump();
+    if (deps.transcode !== undefined && !planned && tag.keyframe && !scheduler.open && video !== null && (audio !== null || srcAudio !== null) && !runT2(deps.transcode, video, audio)) return;
     const sample = { dts: t.outMs * 90, cts: (tag.cts - t.shiftMs) * 90, duration: 0, data: tag.data, keyframe: tag.keyframe };
     const wasOpen = scheduler.open;
     if (scheduler.frame({ dts: sample.dts, pts: sample.dts + sample.cts, keyframe: sample.keyframe }) === "segment_too_long") {
       fail("segment_too_long");
       return;
     }
-    if (!scheduler.open) return; // no segment: before the first keyframe with both configs, or pending a discontinuity
+    if (!scheduler.open) {
+      // No segment: before the first keyframe with both configs, or pending a discontinuity. Transcoded audio: the AAC
+      // configuration does not exist yet and no segment can start (D9), so the session starts at a keyframe without a `start`.
+      if (transcodeAudio === true && (audio === null || aacAwait) && video !== null && srcAudio !== null) {
+        if (tag.keyframe) transcoder?.prestart?.(sample);
+        else transcoder?.pushVideo?.(sample);
+      }
+      return;
+    }
+    transcoder?.pushVideo?.(sample); // after the segment's `start` command, which the scheduler emitted above
     if (!wasOpen) {
       // The scheduler started a segment (stream start §5.5, or after a discontinuity §5.4, R3.13).
       // The audio clock only restarts when its tick unit changed; otherwise it continues from the last flushed frame.
@@ -312,22 +401,64 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Pipel
 
   const onAudioTag = (ts: number, payload: Buffer): void => {
     // Only audio track 0 is used; other tracks are ignored, errors in their packets included (R3.19).
-    for (const r of parseAudioMessage(payload).tracks) {
+    for (const r of parseAudioMessage(payload, { channelCount: mcChannels }).tracks) {
       if (r.trackId !== 0) continue;
       if (r.error) throw r.error;
       onPrimaryAudio(ts, r.tag);
     }
   };
 
+  /** A source audio configuration (Opus / FLAC SequenceStart, AC-3 first frame): transcoded to AAC (D18). */
+  const onSourceAudio = (cfg: SourceAudioConfig): void => {
+    if (!audioTranscodeEnabled) throw new MediaError("unsupported_audio_codec"); // transcode.encoder none (R3.18)
+    if (transcodeAudio === false) throw new MediaError("audio_codec_change"); // the plan (T2) kept the AAC source audio
+    if (sameSourceAudio(srcAudio, cfg)) return;
+    srcAudio = cfg;
+    if (transcodeAudio === null) {
+      audio = null; // an AAC configuration seen before: the source audio is not AAC after all
+      primary.setConfigs(video, null);
+      return;
+    }
+    transcoder?.sourceAudio?.(cfg);
+    if (transcoder !== undefined) aacAwait = true; // the session that follows starts at the next keyframe (prestart) and reports its AAC configuration
+    scheduler.sourceDiscontinuity("config");
+  };
+
   const onPrimaryAudio = (ts: number, tag: AudioTag): void => {
     if (tag.kind === "config") {
+      if (transcodeAudio === true) throw new MediaError("audio_codec_change"); // AAC after the plan transcodes the audio
+      srcAudio = null;
       if (!sameBytes(audio?.raw ?? null, tag.config.raw)) {
         audio = tag.config;
         onConfigChanged();
       }
       return;
     }
-    if (tag.kind === "ignore") return; // enhanced SequenceEnd / MultichannelConfig: never reaches the timeline
+    if (tag.kind === "source_config") {
+      onSourceAudio(tag.config);
+      return;
+    }
+    if (tag.kind === "ignore") {
+      // enhanced SequenceEnd / MultichannelConfig: never reaches the timeline
+      if (tag.source !== undefined && !audioTranscodeEnabled) throw new MediaError("unsupported_audio_codec"); // transcode.encoder none
+      const n = tag.channelCount;
+      if (n !== undefined) {
+        mcChannels = n;
+        if (srcAudio?.synthesized === true && srcAudio.channels !== n) onSourceAudio(synthesizeOpusHead(n)); // n > 2: protocol_error
+      }
+      return;
+    }
+    if (tag.source !== undefined) {
+      if (!audioTranscodeEnabled) throw new MediaError("unsupported_audio_codec"); // transcode.encoder none (R3.18)
+      if (tag.source.config !== undefined) onSourceAudio(tag.source.config);
+      else if (srcAudio === null) return; // before the SequenceStart
+      else if (srcAudio.codec !== tag.source.codec) throw new MediaError("malformed_tag"); // codec switch without a SequenceStart
+      const t = timeline.map("audio", ts);
+      if (t.kind === "jump") onJump();
+      transcoder?.pushAudio?.({ ptsMs: t.outMs, data: tag.data }); // the transcoder drops it while no session can take it
+      return;
+    }
+    if (transcodeAudio === true) throw new MediaError("audio_codec_change");
     const t = timeline.map("audio", ts);
     if (t.kind === "jump") onJump();
     if (!scheduler.open) return; // before the first segment, or pending
@@ -338,12 +469,38 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Pipel
       if (unclampedMs < segmentStartMs - frameMs) return;
       if (audioNextDts !== null && (unclampedMs * activeRate) / 1000 + activeFrameSamples < audioNextDts) return;
     }
-    const tsTicks = Math.round((t.outMs * activeRate) / 1000);
+    pushAudioFrame(t.outMs, tag.data);
+  };
+
+  /** One AAC access unit at `outMs` of the output timeline into the shared audio, keeping the audio clock continuous. */
+  const pushAudioFrame = (outMs: number, data: Buffer): void => {
+    const tsTicks = Math.round((outMs * activeRate) / 1000);
     let dts = audioNextDts ?? tsTicks;
     // RTMP clock ran ahead by more than one frame: move forward, never backward.
     if (audioNextDts !== null && tsTicks - audioNextDts > activeFrameSamples) dts = tsTicks;
     audioNextDts = dts + activeFrameSamples;
-    sharedAudio.push({ dts, duration: activeFrameSamples, data: tag.data });
+    sharedAudio.push({ dts, duration: activeFrameSamples, data });
+  };
+
+  // ---- transcoded audio (D18): what the transcoder's AAC output delivers ----
+  /** FFmpeg's AAC configuration: segments may start from now on (the scheduler's `canStart`). */
+  const onAacOutputConfig = (cfg: AacConfig): void => {
+    aacAwait = false;
+    if (dead || ended || sameBytes(audio?.raw ?? null, cfg.raw)) return;
+    audio = cfg;
+    activeRate = cfg.sampleRate;
+    activeFrameSamples = cfg.samplesPerFrame;
+    audioNextDts = null;
+    sharedAudio.format = { rate: activeRate, frameSamples: activeFrameSamples };
+    sharedAudio.configured = true;
+    primary.setConfigs(video, audio);
+    for (const st of tracks.values()) st.follower?.setConfigs(st.video, audio);
+  };
+
+  /** An AAC access unit of the transcoder's output; `ptsMs` is on the output timeline (the session base added back). */
+  const onAacOutputFrame = (f: { ptsMs: number; data: Buffer }): void => {
+    if (dead || ended || audio === null) return;
+    pushAudioFrame(f.ptsMs, f.data);
   };
 
   return {
@@ -373,6 +530,11 @@ export function createMediaPipeline(deps: PipelineDeps, ctl: SinkControl): Pipel
       }
       primary.close();
       for (const st of tracks.values()) st.follower?.close();
+      try {
+        transcoder?.close();
+      } catch (e) {
+        logger.error("transcoder close failed", { error: e instanceof Error ? e.message : String(e) });
+      }
     },
   };
 }

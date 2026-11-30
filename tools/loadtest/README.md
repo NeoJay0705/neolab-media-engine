@@ -1,4 +1,4 @@
-# Load tools (P4)
+# Load tools (P4, P9)
 
 Measure the engine on one host: N RTMP publishers (FFmpeg, `-c copy` of a 6 Mbps 1080p60 sample, looped), Shield-like LL-HLS viewers, one metadata subscriber, and the engine's `/metrics`. Design: `docs/media-engine-core_P4-observability-loadtest_design.md` §5.
 
@@ -48,3 +48,39 @@ Exit code: 1 on an `invalid` step, an unclean engine exit or any error; in `smok
 
 - `parts_expected` = measure seconds / part target x streams. The engine currently cuts a short extra part at the end of each 2 s segment (about 5 parts per segment for the sample), so `parts_received` is about 1.25 x expected.
 - Lateness: per viewer, `offset = arrival - media time since the first received part`; lateness = offset - the minimum offset over warm-up and window.
+
+## Transcoding mode (P9, V13, R10.8)
+
+```
+npm run build
+npm run loadtest -- --mode transcode --encoder gpu --max-encoders 8 --source h264 --source-fps 30
+npm run loadtest -- --mode transcode --encoder cpu --max-encoders 30 --source hevc --source-fps 30 --counts 1,2,4,6,8
+```
+
+`--transcode` alone is accepted for `--mode transcode`. Needs FFmpeg with `libx264`/`libx265` (sample generation and publishing); `--encoder gpu` needs an NVIDIA GPU and `nvidia-smi`.
+
+One engine run per invocation (`transcode.encoder`, `transcode.maxEncoders` as given). The example hook server returns the ladder for every key (`--ladder`); the stream count is stepped (1, 2, 3, ... or `--counts`); each step starts one more FFmpeg publisher (`-re -stream_loop -1`, `-c copy` of a 64 s 1080p sample), waits for its admission and a warm-up, then measures a window.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--encoder` | `gpu` | `gpu` or `cpu` |
+| `--max-encoders` | 8 | `transcode.maxEncoders` (GeForce: at most 8 NVENC sessions) |
+| `--source`, `--source-fps` | `h264`, 60 | Source codec (`hevc` = E-RTMP, `-rtmp_enhanced_codecs hvc1`, adds the compatibility rendition) and frame rate. 60 = R10.5 / P4 sample; the P9 runs use 30. Samples are generated on first use into `.tmp/loadtest/` (`transcode-sample.mjs`) |
+| `--ladder` | `720:2500000:30,480:1200000:30,360:700000:30` | Hook ladder `height:bitrate:maxFps`, or `none` |
+| `--counts`, `--max-streams` | 1,2,3,... , 40 | Stream counts: strictly increasing positive integers; each step starts publishers until there are `count` of them and waits until all new ones are ready (`--counts 1,3` adds two at step 2) |
+| `--warmup`, `--hold` | 15, 60 | Seconds after admission / measurement window per step |
+| `--latency-limit-ms`, `--fps-ratio` | 500, 0.95 | Stop thresholds |
+| `--t` | 1 | `metadata.batchMaxWaitMs`; also the resolution of the latency measurement |
+| `--tool-cpus`, `--engine-cpus` | `0,1,8,9`, the other online CPUs | The engine and its FFmpeg children share `--engine-cpus` (FFmpeg inherits the engine's affinity, so it is not pinned to one core as in P4) |
+| `--out` | `/tmp/neolab-p9-load/<timestamp>-...` | Output directory |
+| `--dump-metadata yes` | off | Raw metadata stream with receive timestamps (`metadata.ndjson`) |
+
+Stop conditions (the first step where one holds ends the run): `admission_failed` (publisher ended or connection closed `rejected` / `limit_exceeded`, with the `engine_admissions_total` and `engine_connections_closed_total` deltas), `latency` (overall D22 p95 > limit), `fps` (a rendition's lowest per-stream mean fps < ratio x target), `encoder_errors` (`engine_transcoder_failures_total` / `_restarts_total` deltas or `transcoder session failed` log lines since the step began), `stream_failed`, `no_output`, `subscription_ended`.
+
+**Latency (D22), as measured.** One metadata subscriber (protocol v2, all streams) stamps each chunk with a local monotonic time on arrival. A `part` message is sent when the part is complete and fetchable. For every non-gap part of a transcoded rendition that has a source (rendition `0`) part of the same connection with the same `msn` and the same start offset inside the segment (equal within 2 ms; every segment's part 0 and any other coincident start), latency = receive time of the transcoded part's message - receive time of the source part's message. Resolution: the batch wait `--t`. Parts that start at no source part start are not measured (D22).
+
+**Output fps**: mean of `segment_end.frameRate` (frames / duration, measured by the engine) of the complete segments of the window, per stream and rendition; the target is `min(maxFrameRate, source fps)` (compat: the source fps). Also reported: media seconds per second (1.0 = real time) and gap parts.
+
+**Resources per step**: `engine_transcoder_failures_total`, `engine_transcoder_restarts_total`, `engine_transcode_encoders_in_use` / `_limit`; CPU seconds of the engine process and of all its descendants (FFmpeg) from `/proc/<pid>/stat` (sampled every second, shown as percent of one core), `/proc/stat` utilization of the engine CPU set; GPU utilization, encoder utilization, decoder utilization and framebuffer memory from `nvidia-smi dmon -s um -d 1` (mean/max over the window) and the NVENC session count from `nvidia-smi --query-gpu=encoder.stats.sessionCount`.
+
+Outputs in `--out`: `results.json` (options, sample, every step with all numbers, stop condition, engine log statistics), `summary.txt`, `engine.log`, `engine-config.json`, `hook-config.json`, `publishers.log`.

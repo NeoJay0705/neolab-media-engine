@@ -19,6 +19,8 @@ afterEach(async () => {
 
 const SIZE = "640x360";
 const HLS = { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 10 };
+/** HEVC / AV1 need a compatibility rendition unit: the real transcoder (`encoder: cpu`) encodes the compat H.264 rendition next to the passthrough primary. */
+const TRANSCODE = { encoder: "cpu", maxEncoders: 4 };
 
 /** Exact publish argv for FFmpeg: lavfi testsrc + sine, 30 fps, keyframe every 30 frames (1 s), AAC, enhanced FLV over RTMP. */
 export function publishArgs(port: number, fourcc: "hvc1" | "av01", videoCodec: string[]): string[] {
@@ -60,7 +62,7 @@ async function init(env: Env, cid: string): Promise<Record<string, unknown>> {
 }
 
 it("V3 HEVC: E-RTMP hvc1 publish; ffmpeg decodes the LL-HLS playlist without errors; init is hvc1 at the published resolution; codec string hvc1.*", async () => {
-  const env = await setup(undefined, { hls: HLS });
+  const env = await setup(undefined, { hls: HLS, transcode: TRANSCODE });
   const p = await publishAndWait(env, "hvc1", HEVC);
 
   // The publish was accepted as enhanced HEVC: still publishing, no FFmpeg error output.
@@ -87,7 +89,7 @@ it("V3 HEVC: E-RTMP hvc1 publish; ffmpeg decodes the LL-HLS playlist without err
 }, 60000);
 
 it("V3 AV1: E-RTMP av01 publish; ffprobe shows av01; hls.js in Chromium plays it (currentTime advances, no fatal error); codec string av01.*", async () => {
-  const env = await setup(undefined, { hls: HLS });
+  const env = await setup(undefined, { hls: HLS, transcode: TRANSCODE });
   const player = await startPlayerServer({ port: 0, host: "127.0.0.1" });
   closers.push(() => player.close());
   const p = await publishAndWait(env, "av01", AV1);

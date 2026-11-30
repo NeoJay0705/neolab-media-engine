@@ -107,6 +107,22 @@ export interface LogConfig {
   readonly level: LogLevelName;
 }
 
+export type TranscodeEncoder = "none" | "cpu" | "gpu";
+
+/** P9 design §3. */
+export interface TranscodeConfig {
+  readonly encoder: TranscodeEncoder;
+  readonly ffmpegPath: string;
+  /** Capacity in encoders (D20); `encoder: none` means an effective limit of 0. */
+  readonly maxEncoders: number;
+  readonly compatBitrateKbps: number;
+  readonly audioBitrateKbps: number;
+  readonly stallTimeoutMs: number;
+  readonly maxInputBufferMs: number;
+  readonly restartMaxDelayMs: number;
+  readonly gpuProbeIntervalMs: number;
+}
+
 export interface Config {
   readonly nodeId: string;
   readonly rtmp: RtmpConfig;
@@ -122,6 +138,7 @@ export interface Config {
   readonly shutdown: ShutdownConfig;
   readonly metrics: MetricsConfig;
   readonly log: LogConfig;
+  readonly transcode: TranscodeConfig;
 }
 
 export class ConfigError extends Error {
@@ -164,7 +181,7 @@ export function parseConfig(raw: unknown): Config {
   const problems: string[] = [];
   if (!isObj(raw)) throw new ConfigError(["config must be a JSON object"]);
 
-  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown", "metrics", "log"];
+  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown", "metrics", "log", "transcode"];
   for (const k of Object.keys(raw)) {
     if (!topKeys.includes(k)) problems.push(`${k}: unknown key`);
   }
@@ -425,6 +442,26 @@ export function parseConfig(raw: unknown): Config {
   }
   const log: LogConfig = { level };
 
+  // transcode (P9 design §3)
+  const tc = section("transcode", ["encoder", "ffmpegPath", "maxEncoders", "compatBitrateKbps", "audioBitrateKbps", "stallTimeoutMs", "maxInputBufferMs", "restartMaxDelayMs", "gpuProbeIntervalMs"]);
+  const ENCODERS: readonly TranscodeEncoder[] = ["none", "cpu", "gpu"];
+  let encoder: TranscodeEncoder = "none";
+  if (tc.encoder !== undefined) {
+    if (typeof tc.encoder === "string" && (ENCODERS as readonly string[]).includes(tc.encoder)) encoder = tc.encoder as TranscodeEncoder;
+    else problems.push(`transcode.encoder: must be one of ${ENCODERS.join(", ")}`);
+  }
+  const transcode: TranscodeConfig = {
+    encoder,
+    ffmpegPath: str(tc, "transcode", "ffmpegPath", "ffmpeg"),
+    maxEncoders: int(tc, "transcode", "maxEncoders", 0, 0),
+    compatBitrateKbps: int(tc, "transcode", "compatBitrateKbps", 6000, 100, 50000),
+    audioBitrateKbps: int(tc, "transcode", "audioBitrateKbps", 128, 32, 512),
+    stallTimeoutMs: int(tc, "transcode", "stallTimeoutMs", 3000, 500, 60000),
+    maxInputBufferMs: int(tc, "transcode", "maxInputBufferMs", 2000, 200, 10000),
+    restartMaxDelayMs: int(tc, "transcode", "restartMaxDelayMs", 30000, 1000, 600000),
+    gpuProbeIntervalMs: int(tc, "transcode", "gpuProbeIntervalMs", 30000, 1000, 600000),
+  };
+
   if (problems.length > 0) throw new ConfigError(problems);
 
   return Object.freeze({
@@ -441,5 +478,6 @@ export function parseConfig(raw: unknown): Config {
     shutdown: Object.freeze(shutdown),
     metrics: Object.freeze(metrics),
     log: Object.freeze(log),
+    transcode: Object.freeze(transcode),
   });
 }

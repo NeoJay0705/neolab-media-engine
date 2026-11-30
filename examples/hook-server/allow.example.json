@@ -2,6 +2,13 @@
   "secret": "example-hook-secret-change-me",
   "keys": {
     "example-stream-key-1": "stream-0001",
-    "example-stream-key-2": "stream-0002"
+    "example-stream-key-2": {
+      "streamId": "stream-0002",
+      "transcode": [
+        { "height": 720, "bitrate": 2500000, "maxFrameRate": 30 },
+        { "height": 480, "bitrate": 1200000, "maxFrameRate": 30 },
+        { "height": 360, "bitrate": 700000, "maxFrameRate": 30 }
+      ]
+    }
   }
 }

@@ -527,6 +527,14 @@ function summaryMd(res) {
 // ------------------------------------------------------------------------------------------------ main
 
 async function main() {
+  // P9 V13: `--mode transcode` (or a bare `--transcode`) runs the transcoding load test (transcode-run.mjs).
+  const argv = process.argv.slice(2).flatMap((a) => (a === "--transcode" ? ["--mode", "transcode"] : [a]));
+  const modeAt = argv.indexOf("--mode");
+  if (modeAt !== -1 && argv[modeAt + 1] === "transcode") {
+    const { runTranscode } = await import("./transcode-run.mjs");
+    await runTranscode(argv.filter((_, i) => i !== modeAt && i !== modeAt + 1));
+    return;
+  }
   const o = parseArgs(process.argv.slice(2), Object.fromEntries(Object.keys(OPTIONS).map((k) => [k, 1])));
   const mode = o.mode ?? "smoke";
   if (!["smoke", "capacity", "nt", "profile"].includes(mode)) throw new Error(`--mode must be one of smoke, capacity, nt, profile\n${Object.entries(OPTIONS).map(([k, v]) => `  --${k}  ${v}`).join("\n")}`);

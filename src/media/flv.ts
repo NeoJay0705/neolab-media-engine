@@ -4,6 +4,7 @@ import { parseAv1C, stripTemporalDelimiters } from "./av1.js";
 import { parseAvcC, rejectHdr, validateAvcc, type VideoCodec, type VideoConfig } from "./avc.js";
 import { MediaError } from "./errors.js";
 import { parseHevcC } from "./hevc.js";
+import { parseAc3Frame, parseFlacHeader, parseOpusHead, synthesizeOpusHead, type SourceAudioCodec, type SourceAudioConfig } from "./srcaudio.js";
 
 export type VideoTag =
   | { kind: "config"; config: VideoConfig }
@@ -12,9 +13,12 @@ export type VideoTag =
 
 export type AudioTag =
   | { kind: "config"; config: AacConfig }
-  | { kind: "frame"; data: Buffer }
+  /** Enhanced `Opus` / `fLaC` SequenceStart (design P9 D18): the configuration of audio that is transcoded to AAC. */
+  | { kind: "source_config"; config: SourceAudioConfig }
+  /** `source`: a frame of non-AAC audio. AC-3 has no SequenceStart: `source.config` is parsed from the frame (D18). */
+  | { kind: "frame"; data: Buffer; source?: { codec: SourceAudioCodec; config?: SourceAudioConfig } }
   /** Nothing to do; `channelCount` is set by an enhanced MultichannelConfig packet (design P9 D2). */
-  | { kind: "ignore"; channelCount?: number };
+  | { kind: "ignore"; channelCount?: number; /** The packet belongs to non-AAC audio (an AC-3 SequenceStart: AC-3 has none). */ source?: SourceAudioCodec };
 
 /** The codec configuration the frames are parsed against: frames of another codec are a protocol violation. */
 export type VideoContext = Pick<VideoConfig, "codec" | "nalLengthSize">;
@@ -35,6 +39,13 @@ const MODEX_TIMESTAMP_OFFSET_NANO = 0;
 
 const FOURCC_VIDEO: Readonly<Record<string, VideoCodec>> = { avc1: "avc1", hvc1: "hvc1", av01: "av01" };
 const FOURCC_AAC = "mp4a";
+/** Enhanced audio FourCCs that are accepted when transcoded to AAC (P9 D18). */
+const FOURCC_SOURCE_AUDIO: Readonly<Record<string, SourceAudioCodec>> = { Opus: "opus", fLaC: "flac", "ac-3": "ac3" };
+
+/** Context of the audio parsers: the channel count of the last MultichannelConfig packet (an empty Opus SequenceStart uses it). */
+export interface AudioParseContext {
+  channelCount?: number | undefined;
+}
 
 function configFor(codec: VideoCodec, record: Buffer): VideoConfig {
   const config = codec === "avc1" ? parseAvcC(record) : codec === "hvc1" ? parseHevcC(record) : parseAv1C(record);
@@ -307,16 +318,22 @@ export function parseVideoTag(body: Buffer, current?: VideoContext): VideoTag {
   throw new MediaError("malformed_tag");
 }
 
-function audioPacket(packetType: number, cc: string, data: Buffer): AudioTag {
+function audioPacket(packetType: number, cc: string, data: Buffer, ctx: AudioParseContext | undefined): AudioTag {
   if (packetType !== PT_SEQUENCE_START && packetType !== PT_CODED_FRAMES && packetType !== PT_SEQUENCE_END && packetType !== AUDIO_PT_MULTICHANNEL_CONFIG) {
     throw new MediaError("unsupported_packet_type"); // 3 and 6 reserved, 8..15 unknown
   }
-  if (cc !== FOURCC_AAC) throw new MediaError("unsupported_audio_codec"); // Opus, fLaC, ac-3 from P9c
+  const source = FOURCC_SOURCE_AUDIO[cc];
+  if (cc !== FOURCC_AAC && source === undefined) throw new MediaError("unsupported_audio_codec"); // ec-3, .mp3, ...
   switch (packetType) {
     case PT_SEQUENCE_START:
+      if (source === "opus") return { kind: "source_config", config: data.length === 0 ? synthesizeOpusHead(ctx?.channelCount ?? 2) : parseOpusHead(data) };
+      if (source === "flac") return { kind: "source_config", config: parseFlacHeader(data) };
+      if (source === "ac3") return { kind: "ignore", source }; // AC-3 has no SequenceStart (a sender that adds one is accepted)
       return { kind: "config", config: parseAudioSpecificConfig(data) };
     case PT_CODED_FRAMES:
       if (data.length === 0) throw new MediaError("malformed_tag");
+      if (source === "ac3") return { kind: "frame", data, source: { codec: source, config: parseAc3Frame(data) } };
+      if (source !== undefined) return { kind: "frame", data, source: { codec: source } };
       return { kind: "frame", data };
     case PT_SEQUENCE_END:
       return { kind: "ignore" };
@@ -333,7 +350,7 @@ function audioPacket(packetType: number, cc: string, data: Buffer): AudioTag {
   }
 }
 
-function parseEnhancedAudioTag(body: Buffer): AudioTag {
+function parseEnhancedAudioTag(body: Buffer, ctx: AudioParseContext | undefined): AudioTag {
   let packetType = body[0]! & 0x0f;
   let pos = 1;
   if (packetType === PT_MODEX) ({ packetType, pos } = skipModEx(body, pos));
@@ -342,14 +359,14 @@ function parseEnhancedAudioTag(body: Buffer): AudioTag {
     throw new MediaError("unsupported_packet_type"); // 3 and 6 reserved, 8..15 unknown
   }
   if (pos + 4 > body.length) throw new MediaError("malformed_tag");
-  return audioPacket(packetType, body.toString("latin1", pos, pos + 4), body.subarray(pos + 4));
+  return audioPacket(packetType, body.toString("latin1", pos, pos + 4), body.subarray(pos + 4), ctx);
 }
 
 /**
  * Parses an FLV audio tag body into its per-track tags (design P9 D11): see `parseVideoMessage`. The caller uses track 0
  * only; an error inside another track's packet is that entry's `error`.
  */
-export function parseAudioMessage(body: Buffer): TrackMessage<AudioTag> {
+export function parseAudioMessage(body: Buffer, ctx?: AudioParseContext): TrackMessage<AudioTag> {
   if (body.length < 1) throw new MediaError("malformed_tag");
   if (body[0]! >> 4 === 9) {
     let packetType = body[0]! & 0x0f;
@@ -362,17 +379,20 @@ export function parseAudioMessage(body: Buffer): TrackMessage<AudioTag> {
       if (inner === AUDIO_PT_MULTITRACK) throw new MediaError("malformed_tag");
       if (inner === PT_MODEX) throw new MediaError("unsupported_packet_type");
       const tracks = splitTracks(body, pos + 1, multitrackType);
-      return { multitrack: true, tracks: perTrack(tracks, (t) => audioPacket(inner, t.cc, t.data)) };
+      return { multitrack: true, tracks: perTrack(tracks, (t) => audioPacket(inner, t.cc, t.data, ctx)) };
     }
   }
-  return { multitrack: false, tracks: [{ trackId: 0, tag: parseAudioTag(body) }] };
+  return { multitrack: false, tracks: [{ trackId: 0, tag: parseAudioTag(body, ctx) }] };
 }
 
-/** Parses an FLV audio tag body: legacy AAC (sound format 10) or E-RTMP ExAudioTagHeader (9) with `mp4a` (design §5.1, P9 D2). */
-export function parseAudioTag(body: Buffer): AudioTag {
+/**
+ * Parses an FLV audio tag body: legacy AAC (sound format 10) or E-RTMP ExAudioTagHeader (9) with `mp4a`, `Opus`, `fLaC` or
+ * `ac-3` (design §5.1, P9 D2, D18). Whether the non-AAC codecs are accepted at all (`transcode.encoder`) is the caller's decision.
+ */
+export function parseAudioTag(body: Buffer, ctx?: AudioParseContext): AudioTag {
   if (body.length < 1) throw new MediaError("malformed_tag");
   const soundFormat = body[0]! >> 4;
-  if (soundFormat === 9) return parseEnhancedAudioTag(body);
+  if (soundFormat === 9) return parseEnhancedAudioTag(body, ctx);
   if (soundFormat !== 10) throw new MediaError("unsupported_audio_codec");
   if (body.length < 2) throw new MediaError("malformed_tag");
   const packetType = body[1]!;

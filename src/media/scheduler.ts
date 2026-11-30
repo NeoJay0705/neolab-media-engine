@@ -82,9 +82,13 @@ export class Scheduler {
 
   constructor(private readonly cfg: SchedulerConfig) {}
 
-  /** Receives every command emitted from now on, in order. Returns the unsubscribe function. */
-  subscribe(l: SchedulerListener): () => void {
-    this.listeners.push(l);
+  /**
+   * Receives every command emitted from now on, in order. Returns the unsubscribe function. `first`: the listener is called
+   * before every listener subscribed so far (the transcoder acts on a `start` before the primary sees it, D17).
+   */
+  subscribe(l: SchedulerListener, first = false): () => void {
+    if (first) this.listeners.unshift(l);
+    else this.listeners.push(l);
     return () => {
       const i = this.listeners.indexOf(l);
       if (i >= 0) this.listeners.splice(i, 1);

@@ -210,8 +210,8 @@ describe("V1: controlled failures (every violation is a MediaError, closing as p
     }
   });
 
-  it("audio FourCCs other than mp4a: ec-3, .mp3, Opus, fLaC, ac-3, unknown -> unsupported_audio_codec", () => {
-    for (const cc of ["ec-3", ".mp3", "Opus", "fLaC", "ac-3", "xxxx"]) {
+  it("audio FourCCs other than mp4a, Opus, fLaC and ac-3: ec-3, .mp3, unknown -> unsupported_audio_codec", () => {
+    for (const cc of ["ec-3", ".mp3", "xxxx"]) {
       for (const pt of [0, 1, 2, 4]) expect(detail(() => parseAudioTag(exAudio(pt, cc, Buffer.alloc(8))))).toBe("unsupported_audio_codec");
     }
   });
@@ -249,6 +249,7 @@ describe("V1: controlled failures (every violation is a MediaError, closing as p
       { video: Buffer.from([0x80 | (1 << 4) | 6, 1, ...Buffer.from("hvc1"), 0, 0, 0, 0]), detail: "malformed_tag" }, // P9b: a Multitrack packet is split; OneTrack track 0 holds a frame without data
       { audio: exAudio(1, "ec-3", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(0, ".mp3", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
+      // no transcode dependency (encoder none): Opus, FLAC and AC-3 close as protocol_error (R3.18, D18)
       { audio: exAudio(1, "Opus", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(1, "fLaC", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
       { audio: exAudio(0, "ac-3", Buffer.alloc(8)), detail: "unsupported_audio_codec" },
@@ -363,7 +364,7 @@ describe("V4: multitrack packets (design P9 D11, R3.19)", () => {
     expect(cfgOf(tagOf(m, 1))).toMatchObject({ codec: "hvc1" });
     expect(m.tracks[2]!.error?.detail).toBe("unsupported_video_codec");
     expect(cfgOf(tagOf(m, 3))).toMatchObject({ codec: "av01" });
-    const a = parseAudioMessage(exAudioMultitrack(1, "manycodecs", [track(0, "mp4a", Buffer.from([0x21])), track(1, "Opus", Buffer.from([1, 2])), track(2, "mp4a", Buffer.from([0x22]))]));
+    const a = parseAudioMessage(exAudioMultitrack(1, "manycodecs", [track(0, "mp4a", Buffer.from([0x21])), track(1, "ec-3", Buffer.from([1, 2])), track(2, "mp4a", Buffer.from([0x22]))]));
     expect(a.tracks[0]).toMatchObject({ trackId: 0, tag: { kind: "frame" } });
     expect(a.tracks[1]!.error?.detail).toBe("unsupported_audio_codec");
     expect(a.tracks[2]).toMatchObject({ trackId: 2, tag: { kind: "frame" } });

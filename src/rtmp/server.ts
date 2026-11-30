@@ -9,6 +9,7 @@ import { NOOP_OBSERVER, type LifecycleObserver, type Snapshot } from "./lifecycl
 import type { SinkFactory } from "./sink.js";
 import type { TlsMaterial } from "../tls/index.js";
 import { Credentials } from "../reload/credentials.js";
+import type { TranscodeCapacity } from "../transcode/capacity.js";
 
 export type { CloseReason, IngestInfo, MediaSink, SinkControl, SinkFactory } from "./sink.js";
 export type { LifecycleObserver, Snapshot } from "./lifecycle.js";
@@ -34,6 +35,8 @@ export interface RtmpServerOptions {
   onTcpRejected?: () => void;
   /** Called when an admission outcome is applied; `seconds` = hook call duration, absent for pre-hook rejections. */
   onAdmission?: (result: AdmissionResult, seconds?: number) => void;
+  /** P9 D20 T1: the node's transcoding capacity; absent: a hook ladder with entries is rejected with `transcode_capacity`. */
+  transcodeCapacity?: TranscodeCapacity;
 }
 
 export interface RtmpServer {
@@ -120,6 +123,7 @@ export function createRtmpServer(opts: RtmpServerOptions): RtmpServer {
       },
       releaseHook: () => void hooksInFlight--,
       ...(opts.onAdmission === undefined ? {} : { onAdmission: opts.onAdmission }),
+      ...(opts.transcodeCapacity === undefined ? {} : { transcodeCapacity: opts.transcodeCapacity }),
       ...(opts.onIngestBytes === undefined ? {} : { onIngestBytes: opts.onIngestBytes }),
       register: (c, id) => void registry.set(id, c),
       unregister: (id) => void registry.delete(id),

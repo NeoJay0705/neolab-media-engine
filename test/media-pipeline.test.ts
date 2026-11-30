@@ -162,7 +162,7 @@ describe("V4: maximum segment duration", () => {
     const rec = recorder();
     let lastTs = -1;
     let failTs = -1;
-    const ctl = { ready: rec.ctl.ready, fail: (d: string) => { failTs = lastTs; rec.ctl.fail(d); } };
+    const ctl = { ready: rec.ctl.ready, limitExceeded: rec.ctl.limitExceeded, fail: (d: string) => { failTs = lastTs; rec.ctl.fail(d); } };
     const sink = createMediaPipeline({ hls: HLS, logger: rec.logger, output: rec.output, now: () => NOW }, ctl);
     for (const t of tags) {
       lastTs = t.ts;

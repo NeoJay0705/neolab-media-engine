@@ -84,6 +84,8 @@ export interface EngineOptions {
   hookMaxConcurrent?: number;
   /** Logger level (default: debug). */
   logLevel?: LogLevel;
+  /** The `transcode` config section (default: encoder none). */
+  transcode?: Record<string, unknown>;
   onTcpRejected?: () => void;
   onIngestBytes?: (n: number) => void;
   onAdmission?: (result: AdmissionResult, seconds?: number) => void;
@@ -117,6 +119,7 @@ export async function startEngine(opts: EngineOptions = {}): Promise<Engine> {
     ...P2_REQUIRED,
     hook: { url: opts.hookUrl ?? "http://127.0.0.1:1/hook", secret: HOOK_SECRET, timeoutMs: opts.hookTimeoutMs ?? 3000, ...(opts.hookMaxConcurrent === undefined ? {} : { maxConcurrent: opts.hookMaxConcurrent }) },
     ...(opts.rtmps === undefined ? {} : { rtmps: { host: "127.0.0.1", port: 0, ...testTlsFiles(), ...opts.rtmps } }),
+    ...(opts.transcode === undefined ? {} : { transcode: opts.transcode }),
   });
   const lines: string[] = [];
   const logger = createLogger((l) => lines.push(l), undefined, opts.logLevel);

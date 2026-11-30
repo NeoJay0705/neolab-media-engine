@@ -92,7 +92,15 @@ export class SharedAudio {
   private down = false;
   private covered = 0;
 
-  constructor(readonly mode: AudioMode = "source") {}
+  /**
+   * Set once, before the first segment: the pipeline knows the source audio codec only at T2 (design P9 D19), after the
+   * primary exists.
+   */
+  mode: AudioMode;
+
+  constructor(mode: AudioMode = "source") {
+    this.mode = mode;
+  }
 
   /** 90 kHz ticks up to which the AAC samples pushed so far reach. */
   get coveredTicks(): number {
@@ -360,7 +368,10 @@ export class RenditionPipeline {
   private stepGap(c: SchedulerCommand): boolean {
     if (c.type === "start") {
       if (!this.everStarted) {
-        this.cmds.shift(); // nothing to build an init from yet
+        // Nothing to build an init from yet. Recovered before its first segment (an outage, e.g. of transcoded audio, ended):
+        // the rendition leaves gap mode and starts media at this `start`'s keyframe.
+        if (this.inOutage) this.cmds.shift();
+        else this.gap = false;
         return true;
       }
       if (!this.inOutage && c.msn > this.resumeAfter) return false; // recovering: its keyframe resumes media

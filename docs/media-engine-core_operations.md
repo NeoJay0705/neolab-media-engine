@@ -1,6 +1,6 @@
 # Media Engine Core — Operations Notes
 
-Living document for deployment. Design references: `media-engine-core_P2-lifecycle-control_design.md`, `media-engine-core_P3-metadata-stream_design.md`, `media-engine-core_P5-ops-hardening_design.md`.
+Living document for deployment. Design references: `media-engine-core_P2-lifecycle-control_design.md`, `media-engine-core_P3-metadata-stream_design.md`, `media-engine-core_P5-ops-hardening_design.md`, `media-engine-core_P9-abr-ertmp_design.md`.
 
 ## 1. Listeners
 
@@ -14,7 +14,7 @@ Living document for deployment. Design references: `media-engine-core_P2-lifecyc
 
 Advertise the addresses the private services can reach in `advertise.mediaUrl` and `advertise.controlUrl`; they are sent in `node_up` (with `endpoints.metadata`, the subscribe URL on the control listener).
 
-Metrics keys: `metrics.enabled` (boolean), `metrics.host` (non-empty string), `metrics.port` (integer 0–65535); the section is optional. A bind failure exits with code 1, like the other listeners. Metric names and definitions: `media-engine-core_P4-observability-loadtest_design.md` §3 and `media-engine-core_P5-ops-hardening_design.md` §6.
+Metrics keys: `metrics.enabled` (boolean), `metrics.host` (non-empty string), `metrics.port` (integer 0–65535); the section is optional. A bind failure exits with code 1, like the other listeners. Metric names and definitions: `media-engine-core_P4-observability-loadtest_design.md` §3, `media-engine-core_P5-ops-hardening_design.md` §6, `media-engine-core_P7-credential-reload_design.md` and `media-engine-core_P9-abr-ertmp_design.md` §5.
 
 PROXY protocol: `rtmp.proxyProtocol` / `rtmps.proxyProtocol` (default `false`). Enable it only when the L4 LB sends a PROXY v1 or v2 header on **every** connection to that listener; then a connection without a valid header is closed, and the header's client address is the source address sent to the admission hook and logged. LB health checks that send a v2 `LOCAL` header are accepted.
 
@@ -89,6 +89,8 @@ Every metric below maps to an action. No metric label carries a `connectionId` o
 | `engine_connections_closed_total{reason="protocol_error"\|"timeout"\|"limit_exceeded"}` | Spikes | Check encoders or the network |
 | `engine_http_responses_total{code=~"5.."}`, `{code="401"}` | Spikes (health endpoints are not counted) | 5xx: check load; 401: check the Shield / subscriber credentials |
 | `engine_config_reloads_total{result="failure"}` | Any increase | Fix the config file or certificate files (see the `config reload failed` log line) and send `SIGHUP` again |
+| `engine_transcode_encoders_in_use` / `engine_transcode_encoders_limit`, `engine_admissions_total{result="transcode_capacity"}` | Near or at the limit; limit 0 while `encoder` is `gpu` | Scale out transcoding nodes; limit 0 means the GPU probe fails (driver, device) |
+| `engine_transcoder_failures_total`, `engine_transcoder_restarts_total` | Sustained increase | See the `transcoder session failed` log lines (cause and FFmpeg stderr); a GeForce session-limit error means `maxEncoders` is too high |
 
 ## 9. Logs
 
@@ -97,3 +99,23 @@ JSON lines on stdout. `log.level` (default `info`; `debug`, `info`, `warn`, `err
 ## 10. TLS
 
 Certificates and keys are read at start; an unreadable or invalid file stops the start (exit code 1). To replace a certificate, update the files (or `certPath` / `keyPath`) and send `SIGHUP`: new TLS connections use the new certificate, open ones keep theirs. Enabling or disabling TLS on a listener requires a restart.
+
+## 11. Transcoding and E-RTMP (P9)
+
+Ingest accepts E-RTMP H.264, HEVC and AV1 (also legacy FLV codec id 12 HEVC), E-RTMP multitrack (each video track is a rendition) and Opus, FLAC and AC-3 audio (transcoded to AAC). HDR (PQ/HLG) closes with `protocol_error`, detail `hdr_unsupported`. The engine serves `live/<cid>/master.m3u8` (renditions under `r<id>/`); the metadata protocol is version 2 (`metadata-protocol.md`).
+
+| Key | Default | Effect |
+|---|---|---|
+| `transcode.encoder` | `none` | `none`: no transcoding (capacity 0): a non-empty hook list is `rejected`, HEVC/AV1 sources (which need the H.264 compatibility rendition) close with `limit_exceeded`, Opus/FLAC/AC-3 audio closes with `protocol_error`. `gpu`: NVENC; the start fails (exit 1) when the NVENC probe fails. `cpu`: libx264, for development and testing |
+| `transcode.ffmpegPath` | `ffmpeg` | External FFmpeg 6.1 or later with `h264_nvenc` (gpu) or `libx264` (cpu). Checked at start: an NVENC encode probe for `gpu`, `ffmpeg -version` for `cpu` |
+| `transcode.maxEncoders` | 0 | Capacity in encoders: one per transcoded or compatibility video rendition and one for audio transcoding. Admission reserves the hook's rendition count (else `rejected`, detail `transcode_capacity`) and adjusts it when the codecs are known (else `limit_exceeded`, detail `transcode_capacity`). GeForce: at most 8 (NVENC session limit). CPU: from the most expensive expected source (`media-engine-core_P9-abr-ertmp_report.md`) |
+| `transcode.compatBitrateKbps`, `audioBitrateKbps` | 6000, 128 | H.264 compatibility rendition (for HEVC/AV1 sources) and AAC bitrates |
+| `transcode.stallTimeoutMs`, `maxInputBufferMs`, `restartMaxDelayMs`, `gpuProbeIntervalMs` | 3000, 2000, 30000, 30000 | Transcoder failure detection, restart backoff cap and GPU re-probe interval |
+
+The hook response may carry `transcode: [{ height, bitrate, maxFrameRate }]` (`examples/hook-server/allow.example.json`). Renditions at or above the source height are dropped; multitrack input ignores the list. A transcoder failure keeps the ingest and the source rendition; the affected renditions (all of them when audio is transcoded) show `EXT-X-GAP` until FFmpeg restarts at a later segment (backoff from 1 s, doubling to `restartMaxDelayMs`). Changes to `transcode.*` need a restart.
+
+Deployment:
+- FFmpeg is not shipped with the engine; install it on the host or in the image (the Ubuntu build is GPL and runs as a separate program).
+- GPU: NVIDIA driver with NVENC/NVDEC. Containers need the NVIDIA Container Toolkit with `NVIDIA_DRIVER_CAPABILITIES` including `video` (for example `compute,utility,video`) and, on Kubernetes, the NVIDIA device plugin.
+- Cloud NVENC instances: AWS g4dn (T4), g6 (L4); GCP G2 (L4); Azure NCasT4_v3 (T4). Data-center GPUs have no session limit; set `maxEncoders` from a load-tool run (`npm run loadtest -- --mode transcode`, `tools/loadtest/README.md`). Managed services (MediaLive, IVS, GCP Live Stream API) replace the whole pipeline and do not list LL-HLS output.
+- HEVC: ingesting and decoding HEVC may need a patent license (Access Advance) in some deployments; this is a business decision (requirements §11.4). Output renditions are H.264 only.

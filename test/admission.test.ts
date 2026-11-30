@@ -46,7 +46,7 @@ const denyCases: DenyCase[] = [
   stubCase("non-200", "hook_status", (res) => json(res, 500, '{"allow":true,"streamId":"s1"}')),
   stubCase("invalid JSON", "hook_invalid", (res) => json(res, 200, "not json{")),
   stubCase("missing streamId", "hook_invalid", (res) => json(res, 200, '{"allow":true}')),
-  stubCase("non-empty transcode", "transcode_unsupported", (res) => json(res, 200, '{"allow":true,"streamId":"s1","transcode":[{"p":1}]}')),
+  stubCase("invalid transcode ladder (P9: fail closed)", "hook_invalid", (res) => json(res, 200, '{"allow":true,"streamId":"s1","transcode":[{"p":1}]}')),
 ];
 
 describe("V2 admission", () => {
@@ -173,7 +173,7 @@ describe("callHook", () => {
     const s = await startStubHook((_q, res) => json(res, 200, '{"allow":true,"streamId":"x","transcode":[]}'));
     cleanups.push(() => s.close());
     const r = await callHook({ url: s.url, secret: "s", timeoutMs: 2000, maxConcurrent: 100 }, { connectionId: "c", nodeId: "n", bootId: "b", app: "live", streamKey: "k", remoteAddress: "r" });
-    expect(r).toEqual({ allowed: true, streamId: "x" });
+    expect(r).toEqual({ allowed: true, streamId: "x", transcode: [] });
   });
 });
 

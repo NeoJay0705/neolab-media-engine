@@ -167,11 +167,11 @@ export interface Env {
   node: Node;
 }
 
-export async function setup(shutdown?: Record<string, number>, config?: Record<string, unknown>): Promise<Env> {
+export async function setup(shutdown?: Record<string, number>, config?: Record<string, unknown>, keys: Record<string, unknown> = { [STREAM_KEY]: "stream-p2" }): Promise<Env> {
   const receiver = await startReceiver();
   closers.push(() => receiver.close());
   const env = { receiver, hookCalls: 0 } as Env;
-  env.hook = await startHookServer({ secret: HOOK_SECRET, keys: { [STREAM_KEY]: "stream-p2" }, port: 0, host: "127.0.0.1", onRequest: () => void env.hookCalls++ });
+  env.hook = await startHookServer({ secret: HOOK_SECRET, keys: keys as Record<string, string>, port: 0, host: "127.0.0.1", onRequest: () => void env.hookCalls++ });
   closers.push(() => env.hook.close());
   env.node = await startNode({ hookUrl: `http://127.0.0.1:${env.hook.port}/`, eventsUrl: receiver.url, ...(shutdown === undefined ? {} : { shutdown }), ...(config === undefined ? {} : { config }) });
   return env;

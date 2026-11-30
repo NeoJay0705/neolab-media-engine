@@ -23,6 +23,7 @@ import {
 } from "./chunk.js";
 import { ProtocolError } from "./errors.js";
 import { ServerHandshake } from "./handshake.js";
+import type { TranscodeCapacity, TranscodeLease } from "../transcode/capacity.js";
 import type { LifecycleObserver, Snapshot } from "./lifecycle.js";
 import type { CloseReason, MediaSink, SinkFactory } from "./sink.js";
 
@@ -45,11 +46,10 @@ const UC_PING_REQUEST = 6;
 const UC_PING_RESPONSE = 7;
 
 /** Outcome of an admission as applied (P5 design §6, first row). */
-export type AdmissionResult = "allowed" | "denied" | "hook_error" | "hook_timeout" | "capacity" | "draining";
+export type AdmissionResult = "allowed" | "denied" | "hook_error" | "hook_timeout" | "capacity" | "draining" | "transcode_capacity";
 
 const ADMISSION_RESULT: Readonly<Record<string, AdmissionResult>> = {
   hook_denied: "denied",
-  transcode_unsupported: "denied",
   hook_unreachable: "hook_error",
   hook_status: "hook_error",
   hook_invalid: "hook_error",
@@ -79,6 +79,11 @@ export interface ConnectionDeps {
   releaseHook: () => void;
   /** Called when an admission outcome is applied; `seconds` is the hook call duration (absent for pre-hook rejections). */
   onAdmission?: (result: AdmissionResult, seconds?: number) => void;
+  /**
+   * P9 D20 T1: the node's transcoding capacity. Absent: nothing can be reserved, so a hook ladder with entries is rejected
+   * (`transcode_capacity`) and an empty one passes without a lease.
+   */
+  transcodeCapacity?: TranscodeCapacity;
   /** Adds the connection to the registry (it has a connectionId and is not closed). */
   register: (conn: RtmpConnection, connectionId: string) => void;
   /** Called with the length of every socket `data` event. */
@@ -120,6 +125,8 @@ export class RtmpConnection {
   private registered = false;
 
   private sink: MediaSink | undefined;
+  /** T1 reservation; released when the connection closes. */
+  private lease: TranscodeLease | undefined;
   private idleTimer: NodeJS.Timeout | undefined;
   private startupTimer: NodeJS.Timeout | undefined;
   private noMediaTimer: NodeJS.Timeout | undefined;
@@ -444,10 +451,11 @@ export class RtmpConnection {
         fmsVer: "FMS/3,0,1,123",
         capabilities: 31,
         // E-RTMP (R3.20, design P9 D6): ModEx (4) and Multitrack (2) are parsed; every FourCC listed can be forwarded
-        // (4 = CanForward). The client's fourCcList / *FourCcInfoMap / capsEx on connect are accepted and ignored.
+        // (4 = CanForward). Opus, fLaC and ac-3 are decoded (1 = CanDecode) for the AAC transcoding (R3.18) when an encoder
+        // is configured. The client's fourCcList / *FourCcInfoMap / capsEx on connect are accepted and ignored.
         capsEx: 6,
         videoFourCcInfoMap: { avc1: 4, hvc1: 4, av01: 4 },
-        audioFourCcInfoMap: { mp4a: 4 },
+        audioFourCcInfoMap: this.cfg.transcode.encoder === "none" ? { mp4a: 4 } : { mp4a: 4, Opus: 1, fLaC: 1, "ac-3": 1 },
       },
       {
         level: "status",
@@ -524,8 +532,24 @@ export class RtmpConnection {
 
   private onAdmission(result: HookResult, connectionId: string, app: string, seconds: number): void {
     if (this.closed) return;
-    this.emitAdmission(result.allowed ? "allowed" : (ADMISSION_RESULT[result.detail] ?? "hook_error"), seconds);
+    // T1 (D20): a non-empty ladder reserves its length before the connection is admitted. Held from here on, so any close releases it.
+    let t1Failed = false;
+    if (result.allowed) {
+      this.lease = this.deps.transcodeCapacity?.lease(result.transcode.length);
+      t1Failed = this.lease === undefined && result.transcode.length > 0;
+    }
+    this.emitAdmission(result.allowed ? (t1Failed ? "transcode_capacity" : "allowed") : (ADMISSION_RESULT[result.detail] ?? "hook_error"), seconds);
     try {
+      if (result.allowed && t1Failed) {
+        this.streamId = result.streamId; // the `closed` event carries it
+        this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
+          level: "error",
+          code: "NetStream.Publish.BadName",
+          description: "Publish rejected.",
+        });
+        this.close("rejected", "transcode_capacity", true);
+        return;
+      }
       if (!result.allowed) {
         this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
           level: "error",
@@ -536,6 +560,7 @@ export class RtmpConnection {
         return;
       }
       this.streamId = result.streamId;
+      const lease = this.lease;
       const begin = Buffer.alloc(6);
       begin.writeUInt16BE(UC_STREAM_BEGIN, 0);
       begin.writeUInt32BE(MESSAGE_STREAM_ID, 2);
@@ -549,7 +574,7 @@ export class RtmpConnection {
       this.log.info("publish accepted", { connectionId, streamId: result.streamId, app });
 
       this.sink = this.deps.sinkFactory(
-        { connectionId, streamId: result.streamId, app },
+        { connectionId, streamId: result.streamId, app, ...(lease === undefined ? {} : { transcode: { ladder: result.transcode, lease } }) },
         {
           ready: () => {
             if (this.closed || this.isReady) return;
@@ -560,6 +585,7 @@ export class RtmpConnection {
             this.notify((o, s) => o.ready(s));
           },
           fail: (detail) => this.close("protocol_error", detail),
+          limitExceeded: (detail) => this.close("limit_exceeded", detail),
         },
       );
       if (this.closed) {
@@ -622,6 +648,8 @@ export class RtmpConnection {
     }
     this.hookAbort.abort();
     this.releaseHook();
+    this.lease?.release(); // D20: units are released on close, also before T2
+    this.lease = undefined;
     this.parser.pause();
 
     if (flush && this.socket.writable) {

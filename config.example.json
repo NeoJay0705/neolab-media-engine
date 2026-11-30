@@ -64,5 +64,16 @@
   },
   "log": {
     "level": "info"
+  },
+  "transcode": {
+    "encoder": "none",
+    "ffmpegPath": "ffmpeg",
+    "maxEncoders": 0,
+    "compatBitrateKbps": 6000,
+    "audioBitrateKbps": 128,
+    "stallTimeoutMs": 3000,
+    "maxInputBufferMs": 2000,
+    "restartMaxDelayMs": 30000,
+    "gpuProbeIntervalMs": 30000
   }
 }

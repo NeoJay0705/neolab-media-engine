@@ -12,6 +12,7 @@ import { MetadataHub } from "./metadata/index.js";
 import { createReloader } from "./reload/index.js";
 import { Credentials } from "./reload/credentials.js";
 import { createRtmpServer } from "./rtmp/server.js";
+import { checkEncoderAtStart, createTranscodeRuntime, pipelineTranscode } from "./transcode/index.js";
 import { loadAllTls } from "./tls/index.js";
 
 function configPathFromArgv(argv: readonly string[]): string | undefined {
@@ -28,11 +29,20 @@ async function run(config: Config, configPath: string): Promise<void> {
   // Design §2, §4.1 step 1: all TLS material is read and parsed before anything starts; failure exits with code 1.
   const tls = loadAllTls(config);
   const credentials = Credentials.fromConfig(config);
+  // P9 design D21: an unusable encoder fails the start (exit code 1, via the caller's catch) with a clear log.
+  try {
+    await checkEncoderAtStart(config.transcode);
+  } catch (e) {
+    logger.error("transcode encoder check failed", { encoder: config.transcode.encoder, error: e instanceof Error ? e.message : String(e) });
+    throw e;
+  }
+  // The metrics exist after the runtime (their gauges read it): the hooks look them up when a session fails or restarts.
+  const transcode = createTranscodeRuntime(config.transcode, logger, { hooks: { failure: () => metrics?.transcoderFailure(), restart: () => metrics?.transcoderRestart() } });
   if (config.http.shieldSecret === undefined) logger.warn("http.shieldSecret is not set: the Shield credential check is disabled");
 
   // P4 design §3, §4: absent when disabled, so the hot paths pay nothing.
   const metrics = config.metrics.enabled
-    ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics(), maxStreams: () => rtmp.maxStreams() })
+    ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics(), maxStreams: () => rtmp.maxStreams(), transcode: { inUse: () => transcode.capacity.inUse, limit: () => transcode.capacity.limit } })
     : undefined;
   // Design §4.1: node_up is queued first (seq 1); the sender starts only after every listener is bound.
   const events = new EventSender(config.events, { nodeId: config.nodeId, bootId, secret: () => credentials.current.hookSecret, logger, ...(metrics === undefined ? {} : { onDropped: metrics.eventsDropped, onDeliveryFailed: metrics.eventDeliveryFailed }) });
@@ -52,9 +62,11 @@ async function run(config: Config, configPath: string): Promise<void> {
     logger,
     ...(metrics === undefined ? {} : { onIngestBytes: metrics.ingestBytes, onTcpRejected: metrics.tcpRejected, onAdmission: metrics.admission }),
     ...(tls.rtmps === undefined ? {} : { tls: tls.rtmps }),
+    transcodeCapacity: transcode.capacity,
     sinkFactory: (info, ctl) => {
       const output = store.output(info.connectionId, info.streamId);
-      return createMediaPipeline({ hls: config.hls, timestampToleranceMs: config.rtmp.timestampToleranceMs, timestampJumpMs: config.rtmp.timestampJumpMs, logger: logger.child({ connectionId: info.connectionId, streamId: info.streamId }), output, addRendition: output.addRendition }, ctl);
+      const t = pipelineTranscode(transcode, info);
+      return createMediaPipeline({ hls: config.hls, timestampToleranceMs: config.rtmp.timestampToleranceMs, timestampJumpMs: config.rtmp.timestampJumpMs, logger: logger.child({ connectionId: info.connectionId, streamId: info.streamId }), output, addRendition: output.addRendition, ...(t === undefined ? {} : { transcode: t }) }, ctl);
     },
     observer: {
       ready: (s) => events.ready(s),
@@ -91,6 +103,7 @@ async function run(config: Config, configPath: string): Promise<void> {
   let waitDone = false;
   const closing = async (): Promise<void> => {
     logger.info("engine stopping");
+    transcode.probe.stop();
     try {
       await metadata.close(config.shutdown.flushTimeoutMs); // P3 design §6.2 step 4a: before the listeners close
       await Promise.all([http.close(), control.close(), rtmp.close(), ...(metricsServer === undefined ? [] : [metricsServer.close()])]);

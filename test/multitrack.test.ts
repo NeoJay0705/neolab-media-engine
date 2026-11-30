@@ -330,7 +330,7 @@ describe("V4: pipeline", () => {
     const events: string[] = [];
     const logs: Record<string, unknown>[] = [];
     const output = plainOutput();
-    const sink = createMediaPipeline({ hls: HLS, logger: createLogger((l) => logs.push(JSON.parse(l) as Record<string, unknown>)), output, ...extra }, { ready: () => void events.push("ready"), fail: (d) => void events.push(`fail:${d}`) });
+    const sink = createMediaPipeline({ hls: HLS, logger: createLogger((l) => logs.push(JSON.parse(l) as Record<string, unknown>)), output, ...extra }, { ready: () => void events.push("ready"), fail: (d) => void events.push(`fail:${d}`), limitExceeded: (d) => void events.push(`limit:${d}`) });
     return { sink, events, logs, output };
   };
   const feedAll = (sink: { onAudio(ts: number, b: Buffer): void; onVideo(ts: number, b: Buffer): void }, msgs: Msg[]): void => {

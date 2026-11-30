@@ -65,7 +65,8 @@ export type Ev =
   | { e: "segmentEnd"; msn: number; durationSec: number; frameRate: number }
   | { e: "end" }
   | { e: "ready" }
-  | { e: "fail"; detail: string };
+  | { e: "fail"; detail: string }
+  | { e: "limitExceeded"; detail: string };
 
 export interface Recorder {
   events: Ev[];
@@ -91,6 +92,7 @@ export function recorder(): Recorder {
   const ctl: SinkControl = {
     ready: () => events.push({ e: "ready" }),
     fail: (detail) => events.push({ e: "fail", detail }),
+    limitExceeded: (detail) => events.push({ e: "limitExceeded", detail }),
   };
   const logger = createLogger((l) => logs.push(JSON.parse(l) as Record<string, unknown>));
   return {

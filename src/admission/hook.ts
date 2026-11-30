@@ -1,4 +1,5 @@
 import type { HookConfig } from "../config/index.js";
+import type { LadderEntry } from "../transcode/types.js";
 
 export interface HookRequest {
   connectionId: string;
@@ -14,10 +15,27 @@ export type HookDenyDetail =
   | "hook_timeout"
   | "hook_status"
   | "hook_invalid"
-  | "hook_denied"
-  | "transcode_unsupported";
+  | "hook_denied";
 
-export type HookResult = { allowed: true; streamId: string } | { allowed: false; detail: HookDenyDetail };
+/** `transcode`: the validated ladder (P9 D19), empty when none was requested. */
+export type HookResult = { allowed: true; streamId: string; transcode: readonly LadderEntry[] } | { allowed: false; detail: HookDenyDetail };
+
+/** D19 limits. */
+const MAX_LADDER = 8;
+const isInt = (v: unknown, min: number, max: number): v is number => typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
+
+/** Validates a hook `transcode` list (R4.6, D19); undefined when any form is invalid. */
+function parseLadder(v: unknown): LadderEntry[] | undefined {
+  if (!Array.isArray(v) || v.length > MAX_LADDER) return undefined;
+  const out: LadderEntry[] = [];
+  for (const e of v as unknown[]) {
+    if (typeof e !== "object" || e === null || Array.isArray(e)) return undefined;
+    const { height, bitrate, maxFrameRate } = e as Record<string, unknown>;
+    if (!isInt(height, 144, 4320) || height % 2 !== 0 || !isInt(bitrate, 100_000, 50_000_000) || !isInt(maxFrameRate, 1, 120)) return undefined;
+    out.push({ height, bitrate, maxFrameRate });
+  }
+  return out;
+}
 
 const deny = (detail: HookDenyDetail): HookResult => ({ allowed: false, detail });
 
@@ -59,11 +77,13 @@ export async function callHook(cfg: HookConfig, req: HookRequest, signal?: Abort
     if (b.allow === false) return deny("hook_denied");
     if (b.allow !== true) return deny("hook_invalid");
     if (typeof b.streamId !== "string" || b.streamId === "") return deny("hook_invalid");
+    let transcode: readonly LadderEntry[] = [];
     if (b.transcode !== undefined) {
-      if (!Array.isArray(b.transcode)) return deny("hook_invalid");
-      if (b.transcode.length > 0) return deny("transcode_unsupported");
+      const ladder = parseLadder(b.transcode);
+      if (ladder === undefined) return deny("hook_invalid");
+      transcode = ladder;
     }
-    return { allowed: true, streamId: b.streamId };
+    return { allowed: true, streamId: b.streamId, transcode };
   } catch (e) {
     const name = typeof e === "object" && e !== null ? (e as { name?: unknown }).name : undefined;
     return deny(timeout.aborted || name === "TimeoutError" ? "hook_timeout" : "hook_unreachable");

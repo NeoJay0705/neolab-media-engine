@@ -508,6 +508,14 @@ describe("P7 V3: non-reloadable changes are ignored with a warning", () => {
     expect(f.counter("success")).toBe(3);
   });
 
+  it("P9 V12: transcode.* changes need a restart: listed by key path, running values kept", async () => {
+    const f = await start();
+    f.write((c) => ({ ...c, transcode: { encoder: "cpu", maxEncoders: 3, ffmpegPath: "/usr/bin/ffmpeg" } }));
+    expect(f.reload()).toEqual({ ok: true, ignored: ["transcode.encoder", "transcode.ffmpegPath", "transcode.maxEncoders"] });
+    expect(f.reloader.running().transcode).toMatchObject({ encoder: "none", maxEncoders: 0, ffmpegPath: "ffmpeg" });
+    expect(f.logs().find((l) => l.msg === "config reloaded")).toMatchObject({ level: "warn", ignored: ["transcode.encoder", "transcode.ffmpegPath", "transcode.maxEncoders"] });
+  });
+
   it("adding http.tls and rtmps (not running with them): listed by name only, their files are not read, listeners stay cleartext / absent", async () => {
     const f = await start({ tlsHttp: false, tlsRtmps: false });
     expect(f.rtmpsPort).toBeUndefined();

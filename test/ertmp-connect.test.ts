@@ -9,8 +9,10 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-async function connectWith(extra: Record<string, unknown>): Promise<{ engine: Engine; client: RawRtmpClient; result: unknown[]; info: Record<string, unknown> }> {
-  const engine = await startEngine({ hookUrl: "http://127.0.0.1:1/hook" });
+const connectWithConfig = (transcode: Record<string, unknown>): ReturnType<typeof connectWith> => connectWith({}, transcode);
+
+async function connectWith(extra: Record<string, unknown>, transcode?: Record<string, unknown>): Promise<{ engine: Engine; client: RawRtmpClient; result: unknown[]; info: Record<string, unknown> }> {
+  const engine = await startEngine({ hookUrl: "http://127.0.0.1:1/hook", ...(transcode === undefined ? {} : { transcode }) });
   cleanups.push(() => engine.stop());
   const client = await RawRtmpClient.connect(engine.port);
   cleanups.push(async () => client.destroy());
@@ -39,6 +41,19 @@ describe("V1: connect with E-RTMP capabilities", () => {
     // nothing else is advertised
     expect(Object.keys(caps(result).videoFourCcInfoMap as object).sort()).toEqual(["av01", "avc1", "hvc1"]);
     expect(Object.keys(caps(result).audioFourCcInfoMap as object)).toEqual(["mp4a"]);
+  });
+
+  it("with transcode.encoder cpu or gpu the _result adds Opus, fLaC and ac-3 as CanDecode (1); mp4a stays CanForward (4); the video map is unchanged (D6, R3.18)", async () => {
+    for (const encoder of ["cpu", "gpu"]) {
+      const e = await connectWithConfig({ encoder, maxEncoders: 1 });
+      expect(caps(e.result)).toMatchObject({ capsEx: 6, videoFourCcInfoMap: { avc1: 4, hvc1: 4, av01: 4 }, audioFourCcInfoMap: { mp4a: 4, Opus: 1, fLaC: 1, "ac-3": 1 } });
+      expect(Object.keys(caps(e.result).audioFourCcInfoMap as object).sort()).toEqual(["Opus", "ac-3", "fLaC", "mp4a"]);
+    }
+  });
+
+  it("with transcode.encoder none (explicit) the audio map is mp4a only", async () => {
+    const e = await connectWithConfig({ encoder: "none" });
+    expect(caps(e.result).audioFourCcInfoMap).toEqual({ mp4a: 4 });
   });
 
   it("fourCcList, videoFourCcInfoMap, audioFourCcInfoMap and capsEx from the client are accepted and ignored (same _result)", async () => {

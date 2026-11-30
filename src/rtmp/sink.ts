@@ -1,3 +1,5 @@
+import type { IngestTranscode } from "../transcode/types.js";
+
 export type CloseReason =
   | "unpublished"
   | "disconnected"
@@ -13,6 +15,8 @@ export interface IngestInfo {
   connectionId: string;
   streamId: string;
   app: string;
+  /** P9: the hook ladder and the capacity lease (T1). Absent when the node wires no transcoding capacity (the ladder was empty then). */
+  transcode?: IngestTranscode;
 }
 
 export interface SinkControl {
@@ -20,6 +24,8 @@ export interface SinkControl {
   ready(): void;
   /** Closes the connection with reason `protocol_error`. */
   fail(detail: string): void;
+  /** Closes the connection with reason `limit_exceeded` and `detail` (P9 D20: `transcode_capacity` at T2). */
+  limitExceeded(detail: string): void;
 }
 
 export interface MediaSink {

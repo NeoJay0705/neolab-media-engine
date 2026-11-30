@@ -30,6 +30,54 @@ function problems(obj: unknown): string {
   throw new Error("expected ConfigError");
 }
 
+const TRANSCODE_DEFAULTS = {
+  encoder: "none",
+  ffmpegPath: "ffmpeg",
+  maxEncoders: 0,
+  compatBitrateKbps: 6000,
+  audioBitrateKbps: 128,
+  stallTimeoutMs: 3000,
+  maxInputBufferMs: 2000,
+  restartMaxDelayMs: 30000,
+  gpuProbeIntervalMs: 30000,
+};
+
+describe("V12 transcode config (P9 design §3)", () => {
+  it("defaults when the section is absent, frozen", () => {
+    const c = loadConfig(write(base()));
+    expect(c.transcode).toEqual(TRANSCODE_DEFAULTS);
+    expect(Object.isFrozen(c.transcode)).toBe(true);
+  });
+
+  it("accepts every key at its bounds and every encoder", () => {
+    for (const encoder of ["none", "cpu", "gpu"]) expect(loadConfig(write({ ...base(), transcode: { encoder } })).transcode.encoder).toBe(encoder);
+    const lo = { maxEncoders: 0, compatBitrateKbps: 100, audioBitrateKbps: 32, stallTimeoutMs: 500, maxInputBufferMs: 200, restartMaxDelayMs: 1000, gpuProbeIntervalMs: 1000 };
+    const hi = { maxEncoders: 1000, compatBitrateKbps: 50000, audioBitrateKbps: 512, stallTimeoutMs: 60000, maxInputBufferMs: 10000, restartMaxDelayMs: 600000, gpuProbeIntervalMs: 600000 };
+    expect(loadConfig(write({ ...base(), transcode: { ffmpegPath: "/opt/ffmpeg", ...lo } })).transcode).toMatchObject({ ffmpegPath: "/opt/ffmpeg", ...lo });
+    expect(loadConfig(write({ ...base(), transcode: hi })).transcode).toMatchObject(hi);
+  });
+
+  it("rejects out-of-bounds, non-integer and invalid values, naming the key", () => {
+    const bad: [string, unknown][] = [
+      ["encoder", "tpu"], ["encoder", 1], ["ffmpegPath", ""], ["ffmpegPath", 5],
+      ["maxEncoders", -1], ["maxEncoders", 1.5],
+      ["compatBitrateKbps", 99], ["compatBitrateKbps", 50001],
+      ["audioBitrateKbps", 31], ["audioBitrateKbps", 513],
+      ["stallTimeoutMs", 499], ["stallTimeoutMs", 60001],
+      ["maxInputBufferMs", 199], ["maxInputBufferMs", 10001],
+      ["restartMaxDelayMs", 999], ["restartMaxDelayMs", 600001],
+      ["gpuProbeIntervalMs", 999], ["gpuProbeIntervalMs", 600001],
+    ];
+    for (const [k, v] of bad) expect(problems({ ...base(), transcode: { [k]: v } }), `${k}=${String(v)}`).toContain(`transcode.${k}`);
+    expect(problems({ ...base(), transcode: { bogus: 1 } })).toContain("transcode.bogus");
+    expect(problems({ ...base(), transcode: 5 })).toContain("transcode");
+  });
+
+  it("config.example.json carries the section with the defaults", () => {
+    expect(loadConfig("config.example.json").transcode).toEqual(TRANSCODE_DEFAULTS);
+  });
+});
+
 describe("loadConfig", () => {
   it("loads config.example.json with defaults, frozen", () => {
     const c = loadConfig("config.example.json");
@@ -61,6 +109,7 @@ describe("loadConfig", () => {
       shutdown: { flushTimeoutMs: 5000 },
       metrics: { enabled: true, host: "0.0.0.0", port: 9464 },
       log: { level: "info" },
+      transcode: TRANSCODE_DEFAULTS,
     });
     expect("maxStreams" in c.rtmp).toBe(false);
     expect("rtmps" in c).toBe(false);
