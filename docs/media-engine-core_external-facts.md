@@ -32,3 +32,6 @@ Status: verified for requirements §13. Sources: OBS Studio source at tag `32.2.
 | T1 | The project requires `ffmpeg` on PATH (system package). Docker is not required | Decided |
 | T3 | FFmpeg 6.1.1 is installed from apt and provides the `libx264` and `aac` encoders. libx264 with preset `veryfast` and no GOP setting writes `keyint=250 keyint_min=25` (read from the encoder SEI) | PASS |
 | T2 | hls.js 1.7.4, license Apache-2.0. `lowLatencyMode` exists in `HlsConfig` (`dist/hls.d.ts`) | PASS |
+| T4 | (P11) Debian FFmpeg in the official Node.js 22 images: `node:22-bookworm-slim` (Debian 12) offers 5.1.9, below the required 6.1; `node:22-trixie-slim` (Debian 13, Node v22.23.5) offers 7.1.5 with `h264_nvenc`, `libx264`, `h264_cuvid`, `hevc_cuvid`, `av1_cuvid` and `scale_cuda` (the components the engine uses) | PASS (trixie) |
+| T5 | (P11) In a `node:22-trixie-slim` container with Debian FFmpeg 7.1.5, `--gpus all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video` (NVIDIA Container Toolkit, driver 580, RTX 5060 Ti), an `h264_nvenc` encode succeeds | PASS |
+| T6 | (P11) Of the `npm test` files, only `test/transcode-process.test.ts` ("gpu with the real ffmpeg on this machine starts") needs a real NVENC GPU; the other `gpu` cases use fake runners or only build arguments | PASS |
