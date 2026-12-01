@@ -1,6 +1,6 @@
 # P10 recording-dvr — Tasks
 
-Status: DONE (T1–T5; whole-phase review round 1 findings 1–4 fixed; commit pending the user's agreement). Confirmed by the user after read-only review round 1. Design: `media-engine-core_P10-recording-dvr_design.md`.
+Status: DONE (T1–T5; whole-phase review round 1 findings 1–4 fixed; committed in 041f913). Confirmed by the user after read-only review round 1. Design: `media-engine-core_P10-recording-dvr_design.md`.
 
 Execution: tasks run one at a time, in order (they share `dist/`, `npm test` and test helpers). Each task is accepted against its evidence before the next starts. Every task keeps `npm test` (Docker-free) and `npm run test:e2e` green. One commit (no push) after T5, after the public-repo pre-commit check and the user's agreement.
 
