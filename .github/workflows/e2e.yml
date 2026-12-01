@@ -1,0 +1,29 @@
+name: e2e
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm run build
+      - name: Build the container image
+        run: docker build -t neolab-media-engine:e2e .
+      # Sequential files: the CPU transcoding tests assert frame rate and bit rate on a 4 vCPU runner. GPU cases skip without a GPU.
+      - name: End-to-end tests
+        run: npm run test:e2e -- --no-file-parallelism
+        env:
+          ENGINE_IMAGE: neolab-media-engine:e2e

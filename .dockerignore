@@ -1,0 +1,6 @@
+# Allowlist: nothing but the build inputs enters the build context.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/

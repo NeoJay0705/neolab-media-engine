@@ -50,11 +50,14 @@ node dist/main.js --config config.json                                 # in a se
 
 Publish to `rtmp://127.0.0.1:1935/live` with stream key `example-stream-key-1` (the other keys in `allow.json` require transcoding or recording to be configured), find `connectionId` in the `publish accepted` log line, and play `http://127.0.0.1:8080/live/<connectionId>/llhls.m3u8` (for example with `node examples/player/serve.mjs --port 8081` and `http://127.0.0.1:8081/?src=http://127.0.0.1:8080/live/<connectionId>/llhls.m3u8`). Step-by-step: `docs/media-engine-core_P1-ingest-llhls_runbook.md`.
 
+Container: `docker build -t neolab-media-engine .` builds one image (with FFmpeg) for all transcoding modes; images are not published. Running it: `docs/media-engine-core_operations.md` §13.
+
 ## Tests
 
 ```bash
-npm test            # build, type check, unit and process tests (FFmpeg/ffprobe; NVIDIA NVENC GPU for transcode-process.test.ts)
-npm run test:e2e    # end-to-end tests; run `npm run build` first (Chrome, FFmpeg/ffprobe, Docker for the S3-compatible service)
+npm test            # build, type check, unit and process tests (FFmpeg/ffprobe; the NVENC GPU case is skipped without a GPU)
+npm run test:e2e    # end-to-end tests; run `npm run build` first (Chrome, FFmpeg/ffprobe, Docker for the S3-compatible service);
+                    # with ENGINE_IMAGE=<image> also the container tests
 npm run loadtest    # load tools, see tools/loadtest/README.md
 ```
 

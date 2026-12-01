@@ -415,7 +415,7 @@ export async function runTranscode(argv) {
     closeSync(logFd);
     let engineExited = false;
     void engine.exit.then(() => (engineExited = true));
-    for (const end = Date.now() + 30000; ; await sleep(100)) {
+    for (const end = Date.now() + 70000; ; await sleep(100)) {
       if (engineExited) throw new Error(`engine exited at start (see ${logPath})`);
       if (readFileSync(logPath, "utf8").includes('"rtmp listening"')) break;
       if (Date.now() > end) throw new Error("engine start timeout");

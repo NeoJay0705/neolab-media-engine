@@ -1,6 +1,6 @@
 # P11 packaging-ci — Tasks
 
-Status: CONFIRMED by the user after read-only review round 1. Revision 1 (T1b), revised after read-only review round 2, confirmed at the user's delegation. T1: delivered; accepted together with T1b. Design: `media-engine-core_P11-packaging-ci_design.md`.
+Status: IN PROGRESS. T1, T1b, T2 accepted; whole-phase review round 1 (review-agent-neon) findings F1, F3–F6 fixed, F2 (guard for `docker info` parsing) not adopted: a run with `ENGINE_IMAGE` requires Docker and fails either way. Next: implementation commit after the user agrees, push, V6, V7, V9. Confirmed by the user after read-only review round 1; revision 1 (T1b) confirmed at the user's delegation. Design: `media-engine-core_P11-packaging-ci_design.md`.
 
 Execution: tasks run one at a time, in order. Each task is accepted against its evidence before the next starts. Commits: one docs commit (requirements, design, tasks) after the user confirms the design; one implementation commit after T2, after the whole-phase review, the public-repo pre-commit check and the user's agreement; after V6 and V7 pass, a docs commit recording them, then the `v0.1.0` tag on that commit after the user agrees.
 

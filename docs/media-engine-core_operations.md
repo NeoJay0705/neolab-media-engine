@@ -110,7 +110,7 @@ Ingest accepts E-RTMP H.264, HEVC and AV1 (also legacy FLV codec id 12 HEVC), E-
 | Key | Default | Effect |
 |---|---|---|
 | `transcode.encoder` | `none` | `none`: no transcoding (capacity 0): a non-empty hook list is `rejected`, HEVC/AV1 sources (which need the H.264 compatibility rendition) close with `limit_exceeded`, Opus/FLAC/AC-3 audio closes with `protocol_error`. `gpu`: NVENC; the start fails (exit 1) when the NVENC probe fails. `cpu`: libx264, for development and testing |
-| `transcode.ffmpegPath` | `ffmpeg` | External FFmpeg 6.1 or later with `h264_nvenc` (gpu) or `libx264` (cpu). Checked at start: an NVENC encode probe for `gpu`, `ffmpeg -version` for `cpu` |
+| `transcode.ffmpegPath` | `ffmpeg` | External FFmpeg 6.1 or later with `h264_nvenc` (gpu) or `libx264` (cpu). Checked at start: for `gpu` an NVENC encode through `hwupload_cuda,scale_cuda` (up to 60 s; it compiles and caches the CUDA filter, about 7 s on a cold cache), `ffmpeg -version` for `cpu` |
 | `transcode.maxEncoders` | 0 | Capacity in encoders: one per transcoded or compatibility video rendition and one for audio transcoding. Admission reserves the hook's rendition count (else `rejected`, detail `transcode_capacity`) and adjusts it when the codecs are known (else `limit_exceeded`, detail `transcode_capacity`). GeForce: at most 8 (NVENC session limit). CPU: from the most expensive expected source (`media-engine-core_P9-abr-ertmp_report.md`) |
 | `transcode.compatBitrateKbps`, `audioBitrateKbps` | 6000, 128 | H.264 compatibility rendition (for HEVC/AV1 sources) and AAC bitrates |
 | `transcode.stallTimeoutMs`, `maxInputBufferMs`, `restartMaxDelayMs`, `gpuProbeIntervalMs` | 3000, 2000, 30000, 30000 | Transcoder failure detection, restart backoff cap and GPU re-probe interval |
@@ -119,6 +119,7 @@ The hook response may carry `transcode: [{ height, bitrate, maxFrameRate }]` (`e
 
 Deployment:
 - FFmpeg is not shipped with the engine; install it on the host or in the image (the Ubuntu build is GPL and runs as a separate program).
+- (P11) CUDA compute cache: FFmpeg's CUDA filter is compiled for the GPU at first use (about 7 s), longer than `maxInputBufferMs`; the start check compiles it and writes it to the cache, and the sessions load it from there. The cache directory (`CUDA_CACHE_PATH`, else `$HOME/.nv/ComputeCache`) must be writable by the engine user, and `CUDA_CACHE_DISABLE` must not be set; otherwise every GPU session fails with `input_backlog`. Check this for service accounts without a writable home (for example systemd `DynamicUser` or `ProtectHome`).
 - GPU: NVIDIA driver with NVENC/NVDEC. Containers need the NVIDIA Container Toolkit with `NVIDIA_DRIVER_CAPABILITIES` including `video` (for example `compute,utility,video`) and, on Kubernetes, the NVIDIA device plugin.
 - Cloud NVENC instances: AWS g4dn (T4), g6 (L4); GCP G2 (L4); Azure NCasT4_v3 (T4). Data-center GPUs have no session limit; set `maxEncoders` from a load-tool run (`npm run loadtest -- --mode transcode`, `tools/loadtest/README.md`). Managed services (MediaLive, IVS, GCP Live Stream API) replace the whole pipeline and do not list LL-HLS output.
 - HEVC: ingesting and decoding HEVC may need a patent license (Access Advance) in some deployments; this is a business decision (requirements §11.4). Output renditions are H.264 only.
@@ -145,3 +146,31 @@ Storage:
 - The bucket's lifecycle rules (or another system) delete objects; the engine does not. Viewers read objects through the CDN from the bucket, not from the engine.
 - A crash loses the segments not yet uploaded, and the recording has no complete index.
 - Capacity: recording adds upload bandwidth (the sum of rendition bitrates per recorded stream) and HTTPS CPU; the P4/P9 capacity figures were measured without recording.
+
+## 13. Container (P11)
+
+The repository's `Dockerfile` builds one image for `transcode.encoder` `none`, `cpu` and `gpu`: Node.js 22 on Debian 13 (`node:22-trixie-slim`), the built engine and Debian's FFmpeg 7.1. The process runs as `node` (uid 1000) and reads its config from `/etc/neolab-media-engine/config.json`; the image holds no config. Logs are JSON lines on stdout.
+
+Build from a release tag (private services pin the tag, requirements R15.5):
+
+```bash
+git checkout v0.1.0
+docker build -t neolab-media-engine:v0.1.0 .
+# optional: pin the base image
+docker build --build-arg NODE_IMAGE=node:22-trixie-slim@sha256:<digest> -t neolab-media-engine:v0.1.0 .
+```
+
+Run (`none` or `cpu`), then add `--gpus all` for `gpu` (NVIDIA Container Toolkit; the image sets `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video`; on Kubernetes the NVIDIA device plugin):
+
+```bash
+docker run -d --name engine --network host --stop-timeout <seconds> \
+  -v /etc/neolab-media-engine:/etc/neolab-media-engine:ro \
+  neolab-media-engine:v0.1.0
+```
+
+- Ports: inside the container use ports ≥ 1024 (a non-root process cannot bind lower ports where `net.ipv4.ip_unprivileged_port_start` is not lowered, as on Kubernetes); expose 443 for RTMPS through the L4 LB or a port mapping. With port mappings (`-p`) instead of the host network, listeners must bind `0.0.0.0` and `advertise.*` must name the addresses reachable from outside.
+- Mounts: config and TLS files must be readable by the container user. For `SIGHUP` rotation (§2, §10) mount the directory, not a single file or a Kubernetes `subPath`: those pin the original file, so a replaced file is never seen. A `dir` recording store must be writable by the container user.
+- CUDA compute cache (`gpu`): the image sets `CUDA_CACHE_PATH=/var/cache/cuda` (mode 1777, any uid). With a read-only root filesystem mount a writable volume there (for example an `emptyDir`); a persistent volume only shortens the start check (§11).
+- Signals: `docker stop` or pod termination sends `SIGTERM` (signal drain, §3); set `--stop-timeout` or `terminationGracePeriodSeconds` to the §3 grace period (the Docker default is 10 s). `docker kill -s HUP engine` reloads (§2).
+- Licensing: this repository does not publish images. The image contains Debian's FFmpeg (GPL); running a self-built image in your own service does not distribute it, but whoever distributes a built image (a public registry, customers) must meet the GPL terms for FFmpeg, such as offering its source (Debian source packages).
+- Verification: `ENGINE_IMAGE=<image> npm run test:e2e` also runs `test/e2e/container.test.ts` (playback, CPU and GPU transcoding, signals, image contents); without `ENGINE_IMAGE` it is skipped. CI (`.github/workflows/ci.yml`) runs `npm test` and the image build on every push and pull request to `main`; `.github/workflows/e2e.yml` runs the e2e tests with the image when started manually. GPU cases are skipped on machines without NVENC.

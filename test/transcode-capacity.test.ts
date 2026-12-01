@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createLogger } from "../src/log/index.js";
 import { createEngineMetrics } from "../src/metrics/engine.js";
 import { TranscodeCapacity } from "../src/transcode/capacity.js";
-import { checkEncoderAtStart, EncoderProbe, type ProbeOutcome, type ProbeRunner } from "../src/transcode/probe.js";
+import { checkEncoderAtStart, EncoderProbe, START_PROBE_TIMEOUT_MS, type ProbeOutcome, type ProbeRunner } from "../src/transcode/probe.js";
 import { planTranscode, planUnits, updatePlan, type PlanSource } from "../src/transcode/plan.js";
 import { ac3Frame, flacHeader, opusHead, type SourceAudio } from "./helpers/audio-source.js";
 import { exAudio } from "./helpers/codec-vectors.js";
@@ -364,7 +364,10 @@ describe("V9 encoder probe (D21)", () => {
     r.gate.release();
     await again;
     expect(r.calls[0]).toMatchObject({ path: "ffmpeg", timeout: 10_000 });
-    expect(r.calls[0]!.args).toEqual(["-hide_banner", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=30", "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"]);
+    expect(r.calls[0]!.args).toEqual([
+      "-hide_banner", "-init_hw_device", "cuda=cu", "-filter_hw_device", "cu", "-f", "lavfi", "-i", "testsrc=size=512x288:rate=30", "-frames:v", "1",
+      "-vf", "format=nv12,hwupload_cuda,scale_cuda=256:144:format=nv12", "-c:v", "h264_nvenc", "-f", "null", "-",
+    ]);
   });
 
   it("after stop() requestProbe starts no process and answers the last known state; stop() also ends the periodic probe", async () => {
@@ -418,6 +421,7 @@ describe("V9 encoder probe (D21)", () => {
     await waitFor(() => r.calls.length === 1, 1000, "probe run");
     r.gate.release();
     await expect(g).rejects.toThrow(/"gpu".*NVENC probe failed.*\/x\/ffmpeg.*Unknown encoder/);
+    expect(r.calls[0]!.timeout).toBe(START_PROBE_TIMEOUT_MS); // D13: the start check waits for a cold CUDA compile
     const c = checkEncoderAtStart({ encoder: "cpu", ffmpegPath: "/x/ffmpeg", gpuProbeIntervalMs: 1000 }, r.run);
     await waitFor(() => r.calls.length === 2, 1000, "probe run");
     r.gate.release();

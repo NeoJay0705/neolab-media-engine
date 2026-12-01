@@ -3,8 +3,14 @@ import type { TranscodeConfig } from "../config/index.js";
 import type { Logger } from "../log/index.js";
 import type { TranscodeCapacity } from "./capacity.js";
 
-/** D21 probe timeout. */
+/** D21 runtime probe timeout: a hung GPU is still detected quickly (with the CUDA cache written at start the probe takes about 1 s). */
 export const PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * P11 D13 start check timeout. The first GPU probe on a machine without a CUDA compute cache JIT-compiles `scale_cuda` (about 7 s);
+ * the start check is the one place where waiting is harmless, and 60 s leaves margin for slower CPUs.
+ */
+export const START_PROBE_TIMEOUT_MS = 60_000;
 
 export interface ProbeOutcome {
   ok: boolean;
@@ -15,8 +21,23 @@ export interface ProbeOutcome {
 /** Runs `ffmpegPath args...` and reports success (exit status 0 within `timeoutMs`). Injectable for tests. */
 export type ProbeRunner = (ffmpegPath: string, args: readonly string[], timeoutMs: number) => Promise<ProbeOutcome>;
 
-/** D21: the NVENC check (NVENC rejects 128x72, so the frame is 256x144) and the CPU check. */
-export const GPU_PROBE_ARGS: readonly string[] = ["-hide_banner", "-f", "lavfi", "-i", "testsrc=size=256x144:rate=30", "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"];
+/**
+ * D21 / P11 D13: the NVENC check and the CPU check. The GPU probe exercises the CUDA filter the sessions use (a real downscale
+ * 512x288 -> 256x144 through `hwupload_cuda,scale_cuda`; NVENC rejects 128x72), so the start check compiles `scale_cuda` once and
+ * writes it to the CUDA compute cache; later sessions load it from there instead of compiling within their input backlog limit.
+ */
+export const GPU_PROBE_ARGS: readonly string[] = [
+  "-hide_banner",
+  "-init_hw_device", "cuda=cu",
+  "-filter_hw_device", "cu",
+  "-f", "lavfi",
+  "-i", "testsrc=size=512x288:rate=30",
+  "-frames:v", "1",
+  "-vf", "format=nv12,hwupload_cuda,scale_cuda=256:144:format=nv12",
+  "-c:v", "h264_nvenc",
+  "-f", "null",
+  "-",
+];
 export const CPU_PROBE_ARGS: readonly string[] = ["-version"];
 
 export const defaultProbeRunner: ProbeRunner = (ffmpegPath, args, timeoutMs) =>
@@ -53,12 +74,13 @@ type ProbeConfig = Pick<TranscodeConfig, "encoder" | "ffmpegPath" | "gpuProbeInt
 const probeArgs = (encoder: "cpu" | "gpu"): readonly string[] => (encoder === "gpu" ? GPU_PROBE_ARGS : CPU_PROBE_ARGS);
 
 /**
- * D21 start check. `none`: nothing. `cpu`: `ffmpeg -version`. `gpu`: the NVENC probe. Throws an Error with a clear
+ * D21 start check. `none`: nothing. `cpu`: `ffmpeg -version`. `gpu`: the NVENC probe (with `START_PROBE_TIMEOUT_MS`, since a cold
+ * CUDA cache makes the first run compile). Throws an Error with a clear
  * message when the encoder is unusable (the caller exits with code 1).
  */
 export async function checkEncoderAtStart(cfg: ProbeConfig, runner: ProbeRunner = defaultProbeRunner): Promise<void> {
   if (cfg.encoder === "none") return;
-  const o = await runner(cfg.ffmpegPath, probeArgs(cfg.encoder), PROBE_TIMEOUT_MS);
+  const o = await runner(cfg.ffmpegPath, probeArgs(cfg.encoder), START_PROBE_TIMEOUT_MS);
   if (o.ok) return;
   const what = cfg.encoder === "gpu" ? "transcode.encoder is \"gpu\" but the NVENC probe failed (is the NVIDIA driver and an FFmpeg with h264_nvenc available?)" : "transcode.encoder is \"cpu\" but FFmpeg cannot run";
   throw new Error(`${what}; transcode.ffmpegPath=${cfg.ffmpegPath}: ${o.detail ?? "unknown error"}`);

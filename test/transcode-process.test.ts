@@ -5,9 +5,13 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { startHookServer } from "../examples/hook-server/server.mjs";
 import { HOOK_SECRET, killChildren, spawnFfmpeg, waitFor } from "./helpers/harness.js";
+import { hasNvenc } from "./helpers/nvenc.js";
 import { parseProm } from "./helpers/prom.js";
 
 /** P9c T7, V12 (process level, dist/main.js): the start-time encoder check (D21), and capacity metrics / readiness with a real FFmpeg publish. */
+
+// P11 D7: only the real-GPU case needs NVENC; the reason is logged because the default reporter does not list skipped tests.
+if (!hasNvenc) console.log("skipping NVENC GPU test: no usable h264_nvenc encoder");
 
 const dir = mkdtempSync(join(tmpdir(), "transcode-proc-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -106,7 +110,7 @@ describe("V12 start-time encoder check (D21, R5.14)", () => {
     expect(await n.exit).toEqual({ code: 0, signal: null });
   }, 30000);
 
-  it("gpu with the real ffmpeg on this machine starts; the limit gauge shows maxEncoders", async () => {
+  it.skipIf(!hasNvenc)("gpu with the real ffmpeg on this machine starts; the limit gauge shows maxEncoders (requires an NVENC GPU)", async () => {
     const n = start(writeConfig({ encoder: "gpu", maxEncoders: 3 }));
     await port(n, "rtmp listening");
     const m = await metricsOf(await port(n, "metrics listening"));
