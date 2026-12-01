@@ -1,6 +1,6 @@
 # Media Engine Core — Requirements
 
-Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). P5 requirements (marked "(P5)") were confirmed by the user after P4 and revised after a read-only review (round 1). P6 and P7 requirements (marked "(P6)", "(P7)") are proposed after P5 from the §11.2 groups 4–7 evaluation (§11.3), revised after a read-only review (round 1) and confirmed by the user. P9 requirements (marked "(P9)", D1 transcoding / ABR together with D2 E-RTMP) were defined with the user from the evaluation in §11.4 and confirmed by the user. Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
+Status: CONFIRMED after read-only review (round 1). The open choices (F3 opaque `streamId`, F4 both tracks required, F5 close on keyframe interval over the maximum, §14 phasing) were decided from requirement first principles at the user's delegation. Delivery is split into phases (§14). P5 requirements (marked "(P5)") were confirmed by the user after P4 and revised after a read-only review (round 1). P6 and P7 requirements (marked "(P6)", "(P7)") are proposed after P5 from the §11.2 groups 4–7 evaluation (§11.3), revised after a read-only review (round 1) and confirmed by the user. P9 requirements (marked "(P9)", D1 transcoding / ABR together with D2 E-RTMP) were defined with the user from the evaluation in §11.4 and confirmed by the user. P10 requirements (marked "(P10)", D4 recording and DVR) were defined with the user from the evaluation in §11.5, revised after a read-only review (round 1) and confirmed by the user. Each phase gets its own design and tasks documents with the prefix `media-engine-core_P<n>-<name>_`.
 Source: the user's private streaming-protocol survey and the requirement discussion. Survey proposals are not requirements unless listed here.
 
 ## 1. Goal and scope
@@ -70,6 +70,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - T1, after the hook response: a non-empty rendition list reserves transcoding capacity; without free capacity the publish is denied with `closed` reason `rejected`. A publish without a rendition list is checked against R3.7 only.
   - T2, when the codec configuration and resolution are known: if no transcoding is needed (multitrack input, every requested rendition filtered out, H.264 video and AAC audio), the reservation is released. If transcoding is needed without a reservation (non-H.264 video, R5.10; non-AAC audio, R5.12), free capacity is taken; without it the connection closes with `limit_exceeded`.
   - A full transcoding capacity does not make readiness not-ready (R9.3); it is exposed in metrics (R10.6). When the GPU is unusable, the transcoding capacity counts as zero.
+- R4.9 (P10) The hook response may carry a boolean `record` field (absent means false). A recorded connection is uploaded to object storage (R5.16). When the engine has no storage configured, a publish with `record: true` is denied explicitly with `closed` reason `rejected`.
 
 ## 5. Playback output (to the Shield)
 
@@ -98,6 +99,10 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 - R5.13 (P9) Latency: each part of a transcoded rendition is available at most 0.5 s (p95) after the source part with the same start time, at the configured transcoding capacity.
 - R5.14 (P9) Transcoder: an external FFmpeg process; FFmpeg is not shipped with the engine. The encoder is selected by configuration: GPU (NVIDIA NVDEC/NVENC) or CPU (libx264). When the GPU is configured but unusable at start, the start fails (exit code 1). There is no GPU-to-CPU fallback during a stream.
 - R5.15 (P9) Transcoder failure: the ingest connection and the source rendition continue. The transcoder is restarted with an increasing delay (cap configurable, default 30 s) and no retry limit, on the same timeline; the missing time of the affected renditions is reported as a gap in metadata and in the engine's own playlist (`EXT-X-GAP` / `GAP=YES`). If the restarted transcoder produces a different codec configuration, all renditions get a discontinuity at the same point. When the source audio is transcoded (R5.12), every rendition depends on the transcoder and has the gap.
+- R5.16 (P10) Recording upload. For a recorded connection (R4.9), the engine uploads every init segment and every complete segment of every rendition (not parts) to object storage. Segments that are gaps (R5.15) have no object. Object keys are a configured prefix plus the connection-scoped relative path of R5.2 / R5.4, so keys are never reused and contain the random `connectionId` (not sequential names). The engine never deletes uploaded objects. Live playback output is unchanged: the engine serves only its in-memory window (R5.1, R5.8) and does not serve uploaded objects.
+- R5.17 (P10) Storage targets, selected by configuration: the S3-compatible API (AWS S3; Google Cloud Storage through its XML API with HMAC keys) for production, and a local directory for development and testing only.
+- R5.18 (P10) Upload failure. Recording never affects the live stream: a failed upload is retried up to a configurable retry limit, and the data waiting for upload is held in memory up to a configurable limit per node. A segment that exceeds the retry limit or cannot be held within the memory limit is dropped and reported in metadata (R7.3). Init segments are not dropped for the memory limit; a segment is reported as uploaded only after its init segment is uploaded, and when an init segment exceeds the retry limit, the segments that use it are dropped. Segments of a connection that closes are still uploaded. On shutdown (R9.4), pending uploads continue within a bounded time; segments not uploaded by then are reported as dropped.
+- R5.19 (P10) Recording index. For a recorded connection, the engine also writes index objects to object storage, at a configurable interval and once after every segment of the connection is uploaded or dropped. Together, the index objects of a connection list every uploaded init segment and every uploaded, dropped and gap segment with the R7.3 (P10) fields; the last one marks the recording complete. Index object keys are connection-scoped and never reused. Index objects follow the R5.18 retry, memory and shutdown rules, except that the entries of an index object that exceeds the retry limit are written in the next one. The index is the complete record; a recording without a complete mark (crash, or a final index that could not be written) is incomplete.
 
 ## 6. Lifecycle events (engine → backend)
 
@@ -131,6 +136,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   - the oldest available sequence (sliding-window eviction)
   - an explicit connection-closed notification
   - (P9) per rendition: rendition identity, codec string, resolution, bandwidth and frame rate, its own segment and part data, and gaps (R5.15); the shared audio information. This is an incompatible change: the protocol version becomes 2 (R7.8)
+  - (P10) for a recorded connection: for each uploaded init segment its rendition, init version and object key; for each uploaded segment its rendition, sequence number, object key, start time (program date time), duration, discontinuity and init version; for each dropped segment (R5.18) and each gap segment (R5.15) the same fields without the object key, marked as dropped or gap. These notifications continue after the connection-closed notification and after the R5.8 retention, until every segment of the connection is uploaded or dropped (the metadata protocol document is updated, staying compatible with protocol version 2). They are for timely updates only: like other messages they may be coalesced (R7.5) and are not repeated in a re-subscription snapshot (R7.6); a subscriber that missed some reads the recording index (R5.19)
 - R7.4 Messages are batched. A batch is sent when it reaches N messages or waits T ms, whichever comes first. N and T are configurable; provisional defaults are finalized by load-test measurements (§10).
 - R7.5 Slow consumers: engine memory per subscription is bounded.
   - When the backlog exceeds a threshold, the engine stops queueing individual messages and only marks which streams are dirty. When the backlog drains, it sends each dirty stream's latest snapshot (the recent playlist window).
@@ -155,9 +161,9 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 - R9.4 The two ways to drain behave differently:
   - Control API draining keeps the process running until the backend leaves draining.
   - SIGTERM draining exits once the connection count reaches zero, or when the configurable maximum drain wait expires (unlimited by default). On expiry, remaining connections close with reason `shutdown`.
-  - Before exiting, pending events and metadata are flushed within a bounded time.
+  - Before exiting, (P10) pending recording uploads continue within a bounded time (R5.18), then pending events and metadata are flushed within a bounded time.
   - Deployments must configure a matching orchestrator termination grace period.
-- R9.5 A crash loses all in-memory connection state, and no state is persisted. Recovery relies on encoder reconnect plus `bootId` fencing by private services.
+- R9.5 A crash loses all in-memory connection state, and no state is persisted ((P10) segments not yet uploaded are lost in a crash and are not reported). Recovery relies on encoder reconnect plus `bootId` fencing by private services.
 - R9.6 A draining engine stays subscribable and queryable until its connection count reaches zero. A reconnect may land on another engine; the private services must handle a stream moving between engines.
 - R9.7 (P7) Credential reload without restart. On SIGHUP the engine re-reads its configuration file and the configured TLS certificate and key files (also when their paths are unchanged), and applies new TLS certificates and keys (RTMPS, HTTP output) and new shared secrets (`hook.secret`, `control.secret`, `http.shieldSecret`, `metadata.secret`). Existing connections, including metadata subscriptions, stay open; new TLS connections, later requests and new subscriptions use the new values.
   - Each inbound secret (control, Shield, metadata) accepts one or more non-empty values (a single value stays valid), checked in constant time, so the old and new values are both valid during a rotation.
@@ -205,6 +211,9 @@ engine ──admission hook / lifecycle events──► backend ──control AP
   | (P7) Credential reloads by result (success, failure) | A failure → fix the configuration file and reload again |
   | (P9) Transcoding capacity in use and its limit; admissions denied at T1 for transcoding capacity (closes at T2 are counted by the closed-reason metric) | Near or at the limit → scale out GPU nodes |
   | (P9) Transcoder failures and restarts | Sustained failures → check the GPU, driver and FFmpeg on the node |
+  | (P10) Recording segments dropped (R5.18) | Any drop → check object storage and the node network |
+  | (P10) Recording upload failures (each failed attempt) | Sustained failures → check storage credentials, quota and network |
+  | (P10) Recording data waiting for upload and its limit | Near the limit → check storage latency or node upload bandwidth; scale out |
 
 - R10.8 (P9) The load-test tools also measure transcoding capacity and the R5.13 latency per hardware (GPU and CPU encoders), with the R10.5 stream specification and a configurable rendition list. The operations document covers the FFmpeg and GPU driver prerequisites, container GPU access (`NVIDIA_DRIVER_CAPABILITIES` including `video`), the cloud GPU instance mapping, and the HEVC patent-licensing note (a business decision, §11.4).
 
@@ -217,6 +226,7 @@ engine ──admission hook / lifecycle events──► backend ──control AP
 - D3 SRT, WHIP.
 - D4 Recording and DVR.
 - D5 Stall detection by media timestamps advancing slower than wall-clock time.
+- (P10) D4 is adopted for P10 as recording upload (R4.9, R5.16–R5.19); DVR and VOD playlists are built by the playlist server (§11.5, §12).
 - (P9) D1 and D2 are adopted for P9 (§11.4); the items left out of P9 stay deferred: D6 HDR video (PQ/HLG passthrough and tone mapping for H.264 renditions); VP8, VP9 and VVC input; E-RTMP Reconnect Request; multiple audio tracks (for example languages); E-AC-3 and MP3 input; HEVC or AV1 output renditions; GPU-to-CPU fallback during a stream; lifecycle events for transcoder failures.
 
 ### 11.1 Post-MVP candidates (each needs evaluation)
@@ -298,6 +308,20 @@ Source: read-only studies of the E-RTMP specification, encoders, open-source ser
 | Transcoder failure | Restart, ingest continues (R5.15) | OvenMediaEngine, SRS, MediaMTX and Nimble keep the ingest and the source; SRS and MediaMTX restart without a retry limit; GPU-to-CPU fallback exists only at encoder open (Ant Media, Wowza) |
 | Cloud | Same engine, GPU instances | NVENC instances: AWS g4dn (T4), g6 (L4); GCP G2 (L4); Azure NCasT4_v3. Managed services (MediaLive, IVS, GCP Live Stream API) replace the whole pipeline and do not list LL-HLS output |
 
+### 11.5 Evaluation of D4 (P10)
+
+Source: discussion with the user and the official documents below, read by the main agent.
+
+| Item | Decision | Evidence and reason |
+|---|---|---|
+| Recording and DVR together | One upload serves both | DVR (rewind during the live stream) and recording (VOD after it) use the same stored segments; a DVR-only stream is one whose objects other systems delete earlier, so the engine needs one `record` flag |
+| Renditions | All renditions | DVR players still switch renditions; keeping all renditions also gives VOD without re-transcoding. Other systems may delete lower renditions and re-transcode the source |
+| Storage | Object storage, S3-compatible API | Survives node scale-down. GCS XML API is interoperable with S3 tools by changing the endpoint to `https://storage.googleapis.com` and using HMAC keys (https://cloud.google.com/storage/docs/interoperability) |
+| Request rate | Not a bottleneck at the expected scale | Segments only (about 2.5 PUT/s per stream with 2 s segments and 5 renditions). S3: at least 3,500 PUT/s per partitioned prefix (https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html). GCS: about 1,000 writes/s per bucket initially, ramp no faster than doubling every 20 minutes, avoid sequential names (https://cloud.google.com/storage/docs/request-rate); keys contain a random UUID (`connectionId`). The likely limit is node upload bandwidth (the sum of rendition bitrates) |
+| DVR window and long playlists | Not an engine requirement | A long full playlist is costly at join, in player parsing and in playlist-server memory even with delta updates. Time-shifted playlists requested by start/end time keep each playlist small (AWS MediaPackage: query parameters, startover window up to 14 days, https://docs.aws.amazon.com/mediapackage/latest/userguide/time-shifted.html). Built by the playlist server from the metadata time index |
+| Missed notifications | Index objects in storage (R5.19) | A subscriber that re-subscribes, restarts or is coalesced misses upload notifications; replaying a full list on each subscription is large (a 24 h stream has about 200,000 segments) and lost on an engine crash; a storage listing has no times or durations. Index objects survive both and the final one marks completion for VOD |
+| Storage failure | Live continues, gaps reported | Recording is secondary to the live stream; same pattern as the transcoder failure (R5.15) |
+
 ## 12. Out of engine scope (private services)
 
 - Viewer authorization: the playlist server and CDN token checks.
@@ -307,6 +331,7 @@ Source: read-only studies of the E-RTMP specification, encoders, open-source ser
 - CDN/Shield cache-key configuration.
 - The service registry and the autoscaler.
 - How the playlist server scales its consumption capacity.
+- (P10) DVR and VOD playlists, the time index, the DVR window length, joining recordings across reconnects, and the retention and deletion of uploaded objects.
 
 ## 13. Facts to verify during design
 
@@ -330,3 +355,4 @@ Each phase is designed, implemented, reviewed and accepted before the next phase
 | P7 credential-reload | R9.7, R10.6 (reload metric) | Automated tests show, after SIGHUP: new TLS connections get the new certificate while existing connections stay open; old and new inbound secrets both accepted, then only the new one after the old is removed; both the admission hook and lifecycle event deliveries use the new secret; an invalid file keeps the old values; the reload metric changes |
 | P8 part-target | R5.1 (P8 part duration) | A unit test with variable frame gaps shows no part above `PART-TARGET` and no part below 85 % except the exempt ones; found by the iOS device test of P6 (a 501 ms part with a 500 ms target) |
 | P9 abr-ertmp | §1 (scope), R3.17–R3.21, R4.6 (P9), R4.8, R5.9–R5.15, R6.1 (`limit_exceeded` at T2), R7.3 (P9, protocol version 2), R9.1, R10.6 (P9), R10.8 | Automated tests feed E-RTMP HEVC, AV1, legacy id 12 HEVC, Opus/FLAC/AC-3 and multitrack input; hls.js plays the multivariant output; rendition keyframes and discontinuities align; T1/T2 admission and the transcoder restart with gaps behave as specified. Measured on the development machine: added latency within R5.13 and transcoding capacity for GPU and CPU. The design may split this phase |
+| P10 recording-dvr | R4.9, R5.16–R5.19, R7.3 (P10), R9.4 (P10), R9.5 (P10), R10.6 (P10) | Automated tests write to a temporary local directory and delete it afterwards: every init and segment of every rendition of a recorded connection is stored once with the matching metadata; an unrecorded connection uploads nothing; `record: true` without storage is rejected; a failing store keeps the live stream and reports dropped segments within the limit; the index objects list every uploaded and dropped segment and the last one marks completion. The S3-compatible upload is verified against a local S3-compatible service |

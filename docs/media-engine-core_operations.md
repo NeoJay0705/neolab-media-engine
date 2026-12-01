@@ -41,8 +41,8 @@ A reload is all-or-nothing: an invalid config, certificate or key keeps every ru
 
 - Liveness: `GET /health/live`. Readiness: `GET /health/ready` — 503 `{"error":"draining"}` while draining, else 503 `{"error":"full"}` while the stream count is at `rtmp.maxStreams`, else 200. Point the L4 LB health check at readiness so a draining or full engine stops receiving new publishes.
 - API drain: `PUT /v1/node/draining {"draining": true|false}`. The process keeps running until the backend leaves draining.
-- Signal drain (SIGTERM or SIGINT): new publishes are rejected; the process exits when the connection count reaches 0, or when `shutdown.maxDrainWaitMs` expires (absent = unlimited), then sends pending metadata and ends every subscription for up to `shutdown.flushTimeoutMs`, closes the listeners, and flushes events for up to `shutdown.flushTimeoutMs`. Repeated signals are ignored; use SIGKILL to stop at once (events are lost).
-- **Orchestrator termination grace period ≥ `maxDrainWaitMs` + 2 × `flushTimeoutMs` + 1 s.** With an unlimited drain wait, the grace period decides when live streams are cut.
+- Signal drain (SIGTERM or SIGINT): new publishes are rejected; the process exits when the connection count reaches 0, or when `shutdown.maxDrainWaitMs` expires (absent = unlimited), then (with recording) waits up to `shutdown.recordingFlushTimeoutMs` for recording uploads, sends pending metadata and ends every subscription for up to `shutdown.flushTimeoutMs`, closes the listeners, and flushes events for up to `shutdown.flushTimeoutMs`. Repeated signals are ignored; use SIGKILL to stop at once (events are lost).
+- **Orchestrator termination grace period ≥ `maxDrainWaitMs` + 2 × `flushTimeoutMs` + 1 s (+ `recordingFlushTimeoutMs` with recording).** With an unlimited drain wait, the grace period decides when live streams are cut.
 
 ## 4. Events
 
@@ -91,6 +91,9 @@ Every metric below maps to an action. No metric label carries a `connectionId` o
 | `engine_config_reloads_total{result="failure"}` | Any increase | Fix the config file or certificate files (see the `config reload failed` log line) and send `SIGHUP` again |
 | `engine_transcode_encoders_in_use` / `engine_transcode_encoders_limit`, `engine_admissions_total{result="transcode_capacity"}` | Near or at the limit; limit 0 while `encoder` is `gpu` | Scale out transcoding nodes; limit 0 means the GPU probe fails (driver, device) |
 | `engine_transcoder_failures_total`, `engine_transcoder_restarts_total` | Sustained increase | See the `transcoder session failed` log lines (cause and FFmpeg stderr); a GeForce session-limit error means `maxEncoders` is too high |
+| `engine_recording_segments_dropped_total` | Any increase | Check object storage and the node network; the dropped segments are gaps in the recording |
+| `engine_recording_upload_failures_total` | Sustained increase | Check storage credentials, quota and network (see the `recording` warning log lines) |
+| `engine_recording_buffer_bytes` / `engine_recording_buffer_limit_bytes` | Near the limit | Check storage latency or node upload bandwidth; scale out |
 
 ## 9. Logs
 
@@ -119,3 +122,26 @@ Deployment:
 - GPU: NVIDIA driver with NVENC/NVDEC. Containers need the NVIDIA Container Toolkit with `NVIDIA_DRIVER_CAPABILITIES` including `video` (for example `compute,utility,video`) and, on Kubernetes, the NVIDIA device plugin.
 - Cloud NVENC instances: AWS g4dn (T4), g6 (L4); GCP G2 (L4); Azure NCasT4_v3 (T4). Data-center GPUs have no session limit; set `maxEncoders` from a load-tool run (`npm run loadtest -- --mode transcode`, `tools/loadtest/README.md`). Managed services (MediaLive, IVS, GCP Live Stream API) replace the whole pipeline and do not list LL-HLS output.
 - HEVC: ingesting and decoding HEVC may need a patent license (Access Advance) in some deployments; this is a business decision (requirements §11.4). Output renditions are H.264 only.
+
+## 12. Recording (P10)
+
+A publish whose admission hook response has `"record": true` is recorded: the engine uploads every init and complete segment of every rendition to object storage, plus index objects (`docs/metadata-protocol.md` §10). It never deletes objects. With `recording.storage` absent, such a publish is rejected (`closed` reason `rejected`, detail `record_unsupported`).
+
+| Key | Default | Effect |
+|---|---|---|
+| `recording.storage` | absent (disabled) | `{ "type": "s3", "endpoint", "region", "bucket", "accessKeyId", "secretAccessKey", "pathStyle": false, "prefix": "" }`, or `{ "type": "dir", "path", "prefix": "" }` for development and tests only. Object keys are `<prefix>live/<connectionId>/[r<id>/]…`; a non-empty prefix gets a trailing `/` |
+| `recording.maxBufferBytes` | 1073741824 | Memory for data waiting for upload. Over it, new segments are dropped (reported). Size it as the node's recorded bitrate × the storage outage to survive (100 streams × 6 Mbit/s ≈ 75 MB/s → about 14 s at the default) |
+| `recording.maxConcurrentUploads` | 64 | Requests in flight per node |
+| `recording.retryTimeoutMs`, `recording.requestTimeoutMs` | 60000, 15000 | A failed upload is retried (1 s doubling to 10 s) until `retryTimeoutMs`, then dropped; each request is aborted after `requestTimeoutMs` |
+| `recording.indexIntervalMs` | 60000 | Interval of index objects while a connection is recorded |
+| `shutdown.recordingFlushTimeoutMs` | 10000 | At exit, time for pending uploads and final indexes before the metadata flush; add it to the orchestrator termination grace period. Segments not uploaded by then are reported dropped and their recording stays incomplete |
+
+Changes to `recording.*` need a restart (SIGHUP does not reload them).
+
+Storage:
+- AWS S3: `endpoint` `https://s3.<region>.amazonaws.com`, the bucket's `region`; `pathStyle: false`.
+- Google Cloud Storage: `endpoint` `https://storage.googleapis.com`, `region` `auto`, and an HMAC key of a service account with object create permission on the bucket (`accessKeyId` = HMAC access ID, `secretAccessKey` = HMAC secret). Manual check after setup: publish one recorded stream, stop it, and confirm the bucket has `init-*.mp4`, `seg-*.m4s` and an `index-*.json` with `"complete": true` under `<prefix>live/<connectionId>/`.
+- Other S3-compatible services: usually `pathStyle: true`.
+- The bucket's lifecycle rules (or another system) delete objects; the engine does not. Viewers read objects through the CDN from the bucket, not from the engine.
+- A crash loses the segments not yet uploaded, and the recording has no complete index.
+- Capacity: recording adds upload bandwidth (the sum of rendition bitrates per recorded stream) and HTTPS CPU; the P4/P9 capacity figures were measured without recording.

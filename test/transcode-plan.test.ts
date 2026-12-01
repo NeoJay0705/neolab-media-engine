@@ -29,9 +29,9 @@ const allow = (transcode: unknown) => ({ allow: true, streamId: "s1", transcode 
 describe("V8 hook ladder (R4.6, D19)", () => {
   it("a valid ladder is returned as parsed; absent and [] mean no transcoding", async () => {
     const ladder = [E, { height: 480, bitrate: 1_200_000, maxFrameRate: 30 }];
-    expect(await hook(allow(ladder))).toEqual({ allowed: true, streamId: "s1", transcode: ladder });
-    expect(await hook({ allow: true, streamId: "s1" })).toEqual({ allowed: true, streamId: "s1", transcode: [] });
-    expect(await hook(allow([]))).toEqual({ allowed: true, streamId: "s1", transcode: [] });
+    expect(await hook(allow(ladder))).toEqual({ allowed: true, streamId: "s1", transcode: ladder, record: false });
+    expect(await hook({ allow: true, streamId: "s1" })).toEqual({ allowed: true, streamId: "s1", transcode: [], record: false });
+    expect(await hook(allow([]))).toEqual({ allowed: true, streamId: "s1", transcode: [], record: false });
   });
 
   it("the bounds themselves are valid: heights 144 and 4320, bitrates 100000 and 50000000, frame rates 1 and 120, 8 entries", async () => {

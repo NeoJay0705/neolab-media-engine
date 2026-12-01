@@ -55,7 +55,8 @@
     "controlUrl": "http://127.0.0.1:8090"
   },
   "shutdown": {
-    "flushTimeoutMs": 5000
+    "flushTimeoutMs": 5000,
+    "recordingFlushTimeoutMs": 10000
   },
   "metrics": {
     "enabled": true,
@@ -75,5 +76,12 @@
     "maxInputBufferMs": 2000,
     "restartMaxDelayMs": 30000,
     "gpuProbeIntervalMs": 30000
+  },
+  "recording": {
+    "maxBufferBytes": 1073741824,
+    "maxConcurrentUploads": 64,
+    "retryTimeoutMs": 60000,
+    "requestTimeoutMs": 15000,
+    "indexIntervalMs": 60000
   }
 }

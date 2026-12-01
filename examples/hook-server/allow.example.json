@@ -2,6 +2,7 @@
   "secret": "example-hook-secret-change-me",
   "keys": {
     "example-stream-key-1": "stream-0001",
+    "example-stream-key-3": { "streamId": "stream-0003", "record": true },
     "example-stream-key-2": {
       "streamId": "stream-0002",
       "transcode": [

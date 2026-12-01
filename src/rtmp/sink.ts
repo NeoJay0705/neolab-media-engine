@@ -17,6 +17,8 @@ export interface IngestInfo {
   app: string;
   /** P9: the hook ladder and the capacity lease (T1). Absent when the node wires no transcoding capacity (the ladder was empty then). */
   transcode?: IngestTranscode;
+  /** P10: the hook asked for recording (R4.9); present only when true. The sink factory then calls `recorder.track`. */
+  record?: boolean;
 }
 
 export interface SinkControl {

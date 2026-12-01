@@ -2,6 +2,7 @@ import type http from "node:http";
 import { performance } from "node:perf_hooks";
 import type { MetadataConfig } from "../config/index.js";
 import type { HlsStore, StoreChange, StoreObserver } from "../hls/store.js";
+import type { RecordingMessage } from "../recording/recorder.js";
 import type { Logger } from "../log/index.js";
 import { matchesFilter, parseSubscribeBody, type SubscribeFilter } from "./filter.js";
 import type { SubscriptionMetrics } from "../metrics/engine.js";
@@ -306,6 +307,12 @@ class Subscription {
     if (change.type === "ended") k.closedSent = true;
   }
 
+  /** P10 D10: a recording message is timely only: queued as is, dropped while coalescing, never part of a snapshot. */
+  recording(streamId: string, msg: Message): void {
+    if (this.dead || this.ending || this.coalescing || !matchesFilter(this.filter, streamId)) return;
+    this.push(msg);
+  }
+
   removed(connectionId: string): void {
     if (this.dead || this.ending) return;
     this.dirty.delete(connectionId); // the state is gone
@@ -477,6 +484,13 @@ export class MetadataHub implements StoreObserver {
     let built: Message | undefined;
     const msg = (): Message => (built ??= changeMessage(connectionId, ver, change));
     for (const s of [...this.subs]) s.change(connectionId, streamId, ver, change, msg);
+  }
+
+  /** P10 D10: forwards a recorder notification; no `ver`, works for connections the subscriptions do not know. */
+  recording(_connectionId: string, streamId: string, message: RecordingMessage): void {
+    if (this.closing || this.subs.size === 0) return;
+    const msg: Message = { ...message };
+    for (const s of [...this.subs]) s.recording(streamId, msg);
   }
 
   removed(connectionId: string, _streamId: string): void {

@@ -42,6 +42,98 @@ const TRANSCODE_DEFAULTS = {
   gpuProbeIntervalMs: 30000,
 };
 
+const RECORDING_DEFAULTS = { maxBufferBytes: 1073741824, maxConcurrentUploads: 64, retryTimeoutMs: 60000, requestTimeoutMs: 15000, indexIntervalMs: 60000 };
+const S3 = { type: "s3", endpoint: "https://s3.example.com", region: "us-east-1", bucket: "b", accessKeyId: "k", secretAccessKey: "s" };
+
+describe("P10 recording config (design §2)", () => {
+  const recO = (recording: unknown) => ({ ...base(), recording });
+  const rec = (recording: unknown) => write(recO(recording));
+
+  it("defaults when the section is absent: storage absent, frozen", () => {
+    const c = loadConfig(write(base()));
+    expect(c.recording).toEqual(RECORDING_DEFAULTS);
+    expect("storage" in c.recording).toBe(false);
+    expect(Object.isFrozen(c.recording)).toBe(true);
+    expect(c.shutdown.recordingFlushTimeoutMs).toBe(10000);
+    expect(loadConfig("config.example.json").recording).toEqual(RECORDING_DEFAULTS);
+  });
+
+  it("s3 storage with defaults (pathStyle false, prefix empty), frozen", () => {
+    const c = loadConfig(rec({ storage: S3 }));
+    expect(c.recording.storage).toEqual({ ...S3, pathStyle: false, prefix: "" });
+    expect(Object.isFrozen(c.recording.storage)).toBe(true);
+  });
+
+  it("s3 storage explicit pathStyle; dir storage", () => {
+    expect(loadConfig(rec({ storage: { ...S3, pathStyle: true, prefix: "rec" } })).recording.storage).toMatchObject({ pathStyle: true, prefix: "rec/" });
+    expect(loadConfig(rec({ storage: { type: "dir", path: "/tmp/x" } })).recording.storage).toEqual({ type: "dir", path: "/tmp/x", prefix: "" });
+    expect(loadConfig(rec({ storage: { type: "dir", path: "/tmp/x", prefix: "a/b/" } })).recording.storage).toMatchObject({ prefix: "a/b/" });
+  });
+
+  it("numeric keys accept their bounds", () => {
+    const lo = { maxBufferBytes: 16777216, maxConcurrentUploads: 1, retryTimeoutMs: 1000, requestTimeoutMs: 1000, indexIntervalMs: 1000 };
+    const hi = { maxBufferBytes: 2 ** 40, maxConcurrentUploads: 1024, retryTimeoutMs: 2147483647, requestTimeoutMs: 2147483647, indexIntervalMs: 2147483647 };
+    expect(loadConfig(rec(lo)).recording).toEqual(lo);
+    expect(loadConfig(rec(hi)).recording).toEqual(hi);
+    expect(loadConfig(write({ ...base(), shutdown: { recordingFlushTimeoutMs: 0 } })).shutdown.recordingFlushTimeoutMs).toBe(0);
+    expect(loadConfig(write({ ...base(), shutdown: { recordingFlushTimeoutMs: 2147483647 } })).shutdown.recordingFlushTimeoutMs).toBe(2147483647);
+  });
+
+  it("numeric keys reject values outside their bounds and non-integers", () => {
+    const bad: [string, unknown[]][] = [
+      ["maxBufferBytes", [16777215, 0, 1.5, "1"]],
+      ["maxConcurrentUploads", [0, 1025, 1.5]],
+      ["retryTimeoutMs", [999, 2147483648, 1.5]],
+      ["requestTimeoutMs", [999, 2147483648, 1.5]],
+      ["indexIntervalMs", [999, 2147483648, 1.5]],
+    ];
+    for (const [k, vs] of bad) for (const v of vs) expect(problems(recO({ [k]: v }))).toContain(`recording.${k}: must be an integer`);
+    for (const v of [-1, 2147483648, 1.5]) expect(problems({ ...base(), shutdown: { recordingFlushTimeoutMs: v } })).toContain("shutdown.recordingFlushTimeoutMs: must be an integer 0..2147483647");
+  });
+
+  it("normalizes a prefix: a trailing / is appended when missing", () => {
+    for (const [given, want] of [["rec", "rec/"], ["rec/", "rec/"], ["a/b.c_d-e", "a/b.c_d-e/"], ["A1", "A1/"]]) {
+      expect(loadConfig(rec({ storage: { ...S3, prefix: given } })).recording.storage?.prefix).toBe(want);
+    }
+    expect(loadConfig(rec({ storage: { ...S3, prefix: "" } })).recording.storage?.prefix).toBe("");
+  });
+
+  it("rejects invalid prefixes", () => {
+    for (const prefix of ["/rec", "/", "a/../b", "..", ".", "a/./b", "a/.", "a//b", "a b", "a?", "é", "a\\b", 5, null]) {
+      expect(problems(recO({ storage: { ...S3, prefix } })), String(prefix)).toContain("recording.storage.prefix");
+      expect(problems(recO({ storage: { type: "dir", path: "/x", prefix } })), String(prefix)).toContain("recording.storage.prefix");
+    }
+  });
+
+  it("rejects an invalid endpoint", () => {
+    for (const endpoint of ["ftp://x", "not a url", "s3.example.com", 5]) expect(problems(recO({ storage: { ...S3, endpoint } }))).toContain("recording.storage.endpoint");
+    expect(loadConfig(rec({ storage: { ...S3, endpoint: "http://127.0.0.1:9000" } })).recording.storage).toMatchObject({ endpoint: "http://127.0.0.1:9000" });
+  });
+
+  it("rejects an invalid bucket", () => {
+    for (const bucket of ["", "a/b", "a b", "a\tb", "/"]) expect(problems(recO({ storage: { ...S3, bucket } }))).toContain("recording.storage.bucket");
+  });
+
+  it("rejects missing and wrong-typed storage fields, unknown types and unknown keys", () => {
+    const missing = problems(recO({ storage: { type: "s3" } }));
+    for (const k of ["endpoint", "region", "bucket", "accessKeyId", "secretAccessKey"]) expect(missing).toContain(`recording.storage.${k}: required`);
+    expect(problems(recO({ storage: { type: "dir" } }))).toContain("recording.storage.path: required");
+    expect(problems(recO({ storage: { ...S3, pathStyle: "yes" } }))).toContain("recording.storage.pathStyle: must be a boolean");
+    expect(problems(recO({ storage: { type: "gcs" } }))).toContain("recording.storage.type");
+    expect(problems(recO({ storage: {} }))).toContain("recording.storage.type");
+    expect(problems(recO({ storage: "s3" }))).toContain("recording.storage: must be an object");
+    expect(problems(recO({ storage: { ...S3, path: "/x" } }))).toContain("recording.storage.path: unknown key");
+    expect(problems(recO({ storage: { type: "dir", path: "/x", bucket: "b" } }))).toContain("recording.storage.bucket: unknown key");
+    expect(problems(recO({ bogus: 1 }))).toContain("recording.bogus: unknown key");
+    expect(problems(recO(5))).toContain("recording: must be an object");
+    expect(problems({ ...base(), shutdown: { bogus: 1 } })).toContain("shutdown.bogus: unknown key");
+  });
+
+  it("problem messages never contain the secret key", () => {
+    expect(problems(recO({ storage: { ...S3, secretAccessKey: "TOPSECRETVALUE", bucket: "a/b" } }))).not.toContain("TOPSECRETVALUE");
+  });
+});
+
 describe("V12 transcode config (P9 design §3)", () => {
   it("defaults when the section is absent, frozen", () => {
     const c = loadConfig(write(base()));
@@ -106,11 +198,13 @@ describe("loadConfig", () => {
       metadata: { secret: ["change-me"], batchMaxMessages: 100, batchMaxWaitMs: 1, noProgressTimeoutMs: 30000, heartbeatIntervalMs: 5000 },
       events: { url: "http://127.0.0.1:3000/events", timeoutMs: 3000, bufferSize: 10000 },
       advertise: { mediaUrl: "http://127.0.0.1:8080", controlUrl: "http://127.0.0.1:8090" },
-      shutdown: { flushTimeoutMs: 5000 },
+      shutdown: { flushTimeoutMs: 5000, recordingFlushTimeoutMs: 10000 },
       metrics: { enabled: true, host: "0.0.0.0", port: 9464 },
       log: { level: "info" },
       transcode: TRANSCODE_DEFAULTS,
+      recording: RECORDING_DEFAULTS,
     });
+    expect("storage" in c.recording).toBe(false);
     expect("maxStreams" in c.rtmp).toBe(false);
     expect("rtmps" in c).toBe(false);
     expect("tls" in c.http).toBe(false);
@@ -188,7 +282,7 @@ describe("loadConfig", () => {
     const c = loadConfig(write(base()));
     expect(c.rtmp.maxConnectionDurationMs).toBe(172800000);
     expect(c.rtmp.stallTimeoutMs).toBe(5000);
-    expect(c.shutdown).toEqual({ flushTimeoutMs: 5000 });
+    expect(c.shutdown).toEqual({ flushTimeoutMs: 5000, recordingFlushTimeoutMs: 10000 });
     expect("maxDrainWaitMs" in c.shutdown).toBe(false);
     expect("rtmps" in c).toBe(false);
     expect("shieldSecret" in c.http).toBe(false);
@@ -209,7 +303,7 @@ describe("loadConfig", () => {
     expect(c.rtmps).toEqual({ host: "0.0.0.0", port: 0, proxyProtocol: false, certPath: "/c.pem", keyPath: "/k.pem" });
     expect(c.http.tls).toEqual({ certPath: "/c.pem", keyPath: "/k.pem" });
     expect(c.http.shieldSecret).toEqual(["x"]);
-    expect(c.shutdown).toEqual({ maxDrainWaitMs: 60000, flushTimeoutMs: 100 });
+    expect(c.shutdown).toEqual({ maxDrainWaitMs: 60000, flushTimeoutMs: 100, recordingFlushTimeoutMs: 10000 });
   });
 
   it("rejects stallTimeoutMs >= noMediaTimeoutMs (explicit and via the default)", () => {

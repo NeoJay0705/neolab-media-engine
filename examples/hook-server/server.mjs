@@ -5,8 +5,9 @@
 // Hook contract (see the P1 design, section 4):
 //   POST <any path except /events>   Authorization: Bearer <secret>
 //   body  { connectionId, nodeId, bootId, app, streamKey, remoteAddress }
-//   200   { allow: true, streamId[, transcode] }   when streamKey is in the allow list; `transcode` (P9, R4.6) is the
-//         entry's ladder [{ height, bitrate, maxFrameRate }] when the allow file gives one
+//   200   { allow: true, streamId[, transcode][, record] }   when streamKey is in the allow list; `transcode` (P9, R4.6) is the
+//         entry's ladder [{ height, bitrate, maxFrameRate }] when the allow file gives one; `record` (P10, R4.9) is the
+//         entry's boolean when the allow file gives one (the engine rejects a non-boolean with hook_invalid)
 //   200   { allow: false }            otherwise
 //   401   when the Authorization header is missing or wrong
 //
@@ -22,7 +23,7 @@
 //   otherwise, or on any failure -> deny (fail closed).
 //
 // CLI:  node examples/hook-server/server.mjs --config examples/hook-server/allow.example.json --port 9000
-// Config file: { "secret": "...", "keys": { "<streamKey>": "<streamId>" | { "streamId": "...", "transcode": [{ "height": 720, "bitrate": 2500000, "maxFrameRate": 30 }] } },
+// Config file: { "secret": "...", "keys": { "<streamKey>": "<streamId>" | { "streamId": "...", "transcode": [{ "height": 720, "bitrate": 2500000, "maxFrameRate": 30 }], "record": true } },
 //                "controlSecret": "...", "takeover": { "staleMs": 5000 } }
 // The ladder is passed through as given (the engine validates it: even height 144-4320, bitrate 100000-50000000, maxFrameRate 1-120, at most 8 entries).
 
@@ -68,7 +69,7 @@ function send(res, status, obj) {
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /**
- * @param {{ secret: string, keys: Record<string, string | { streamId: string, transcode?: unknown[] }>, port?: number, host?: string,
+ * @param {{ secret: string, keys: Record<string, string | { streamId: string, transcode?: unknown[], record?: boolean }>, port?: number, host?: string,
  *           controlSecret?: string, takeover?: { staleMs: number },
  *           onRequest?: (info: { headers: import("node:http").IncomingHttpHeaders, body: unknown }) => void }} opts
  * @returns {Promise<{ port: number, host: string, close: () => Promise<void>,
@@ -201,11 +202,12 @@ export async function startHookServer({ secret, keys, port = 0, host = "127.0.0.
     const entry = keys[key];
     const streamId = typeof entry === "string" ? entry : entry.streamId;
     const transcode = isObj(entry) && Array.isArray(entry.transcode) ? entry.transcode : undefined;
+    const record = isObj(entry) && Object.hasOwn(entry, "record") ? entry.record : undefined;
     const admit = () => {
       if (typeof body.connectionId === "string" && typeof body.nodeId === "string") {
         active.set(body.connectionId, { nodeId: body.nodeId, bootId: String(body.bootId), connectionId: body.connectionId, streamId });
       }
-      return transcode === undefined ? { allow: true, streamId } : { allow: true, streamId, transcode };
+      return { allow: true, streamId, ...(transcode === undefined ? {} : { transcode }), ...(record === undefined ? {} : { record }) };
     };
     if (takeover === undefined) return admit();
     const prev = streamChains.get(streamId) ?? Promise.resolve();

@@ -532,6 +532,22 @@ export class RtmpConnection {
 
   private onAdmission(result: HookResult, connectionId: string, app: string, seconds: number): void {
     if (this.closed) return;
+    // P10 D2: `record: true` needs configured storage; checked before the T1 lease so nothing is held.
+    if (result.allowed && result.record && this.cfg.recording.storage === undefined) {
+      this.streamId = result.streamId; // the `closed` event carries it
+      this.emitAdmission("denied", seconds);
+      try {
+        this.sendCommand(CSID_STREAM, MESSAGE_STREAM_ID, "onStatus", 0, null, {
+          level: "error",
+          code: "NetStream.Publish.BadName",
+          description: "Publish rejected.",
+        });
+        this.close("rejected", "record_unsupported", true);
+      } catch (e) {
+        this.fail(e);
+      }
+      return;
+    }
     // T1 (D20): a non-empty ladder reserves its length before the connection is admitted. Held from here on, so any close releases it.
     let t1Failed = false;
     if (result.allowed) {
@@ -574,7 +590,7 @@ export class RtmpConnection {
       this.log.info("publish accepted", { connectionId, streamId: result.streamId, app });
 
       this.sink = this.deps.sinkFactory(
-        { connectionId, streamId: result.streamId, app, ...(lease === undefined ? {} : { transcode: { ladder: result.transcode, lease } }) },
+        { connectionId, streamId: result.streamId, app, ...(result.record ? { record: true } : {}), ...(lease === undefined ? {} : { transcode: { ladder: result.transcode, lease } }) },
         {
           ready: () => {
             if (this.closed || this.isReady) return;

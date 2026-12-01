@@ -67,6 +67,8 @@ export interface ShutdownConfig {
   /** Absent means unlimited. */
   readonly maxDrainWaitMs?: number;
   readonly flushTimeoutMs: number;
+  /** P10 D11: time the recorder gets to upload what is left; 0 abandons at once. */
+  readonly recordingFlushTimeoutMs: number;
 }
 
 export interface HookConfig {
@@ -123,6 +125,36 @@ export interface TranscodeConfig {
   readonly gpuProbeIntervalMs: number;
 }
 
+/** P10 design §2. `prefix` is normalized: "" or ends with "/". */
+export interface S3StorageConfig {
+  readonly type: "s3";
+  readonly endpoint: string;
+  readonly region: string;
+  readonly bucket: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly pathStyle: boolean;
+  readonly prefix: string;
+}
+
+export interface DirStorageConfig {
+  readonly type: "dir";
+  readonly path: string;
+  readonly prefix: string;
+}
+
+export type StorageConfig = S3StorageConfig | DirStorageConfig;
+
+export interface RecordingConfig {
+  /** Absent: recording disabled. */
+  readonly storage?: StorageConfig;
+  readonly maxBufferBytes: number;
+  readonly maxConcurrentUploads: number;
+  readonly retryTimeoutMs: number;
+  readonly requestTimeoutMs: number;
+  readonly indexIntervalMs: number;
+}
+
 export interface Config {
   readonly nodeId: string;
   readonly rtmp: RtmpConfig;
@@ -139,6 +171,7 @@ export interface Config {
   readonly metrics: MetricsConfig;
   readonly log: LogConfig;
   readonly transcode: TranscodeConfig;
+  readonly recording: RecordingConfig;
 }
 
 export class ConfigError extends Error {
@@ -156,6 +189,9 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 
 /** Node.js setTimeout turns larger delays into 1 ms. */
 const MAX_TIMER_MS = 2147483647;
+
+/** P10 design §2: no leading "/", no ".." and no "//" are checked separately. */
+const PREFIX_RE = /^[A-Za-z0-9._/-]+$/;
 
 const NODE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -181,7 +217,7 @@ export function parseConfig(raw: unknown): Config {
   const problems: string[] = [];
   if (!isObj(raw)) throw new ConfigError(["config must be a JSON object"]);
 
-  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown", "metrics", "log", "transcode"];
+  const topKeys = ["nodeId", "rtmp", "rtmps", "hook", "http", "hls", "control", "metadata", "events", "advertise", "shutdown", "metrics", "log", "transcode", "recording"];
   for (const k of Object.keys(raw)) {
     if (!topKeys.includes(k)) problems.push(`${k}: unknown key`);
   }
@@ -416,11 +452,12 @@ export function parseConfig(raw: unknown): Config {
     mediaUrl: raw.advertise === undefined ? "" : httpUrl(a, "advertise", "mediaUrl"),
     controlUrl: raw.advertise === undefined ? "" : httpUrl(a, "advertise", "controlUrl"),
   };
-  const sd = section("shutdown", ["maxDrainWaitMs", "flushTimeoutMs"]);
+  const sd = section("shutdown", ["maxDrainWaitMs", "flushTimeoutMs", "recordingFlushTimeoutMs"]);
   const maxDrainWaitMs = sd.maxDrainWaitMs === undefined ? undefined : int(sd, "shutdown", "maxDrainWaitMs", 1, 1, MAX_TIMER_MS);
   const shutdown: ShutdownConfig = {
     ...(maxDrainWaitMs === undefined ? {} : { maxDrainWaitMs }),
     flushTimeoutMs: int(sd, "shutdown", "flushTimeoutMs", 5000, 1, MAX_TIMER_MS),
+    recordingFlushTimeoutMs: int(sd, "shutdown", "recordingFlushTimeoutMs", 10000, 0, MAX_TIMER_MS),
   };
 
   // metrics (P4 design §2)
@@ -462,6 +499,55 @@ export function parseConfig(raw: unknown): Config {
     gpuProbeIntervalMs: int(tc, "transcode", "gpuProbeIntervalMs", 30000, 1000, 600000),
   };
 
+  // recording (P10 design §2)
+  const rc = section("recording", ["storage", "maxBufferBytes", "maxConcurrentUploads", "retryTimeoutMs", "requestTimeoutMs", "indexIntervalMs"]);
+  const prefixOf = (o: Obj, sec: string): string => {
+    const v = o.prefix;
+    if (v === undefined || v === "") return "";
+    if (typeof v !== "string" || !PREFIX_RE.test(v) || v.startsWith("/") || v.includes("..") || v.includes("//") || v.split("/").includes(".")) {
+      problems.push(`${sec}.prefix: must be empty or match [A-Za-z0-9._/-]+ without a leading "/", "..", "//" or a "." segment`);
+      return "";
+    }
+    return v.endsWith("/") ? v : `${v}/`;
+  };
+  const storageOf = (): StorageConfig | undefined => {
+    const v = rc.storage;
+    if (v === undefined) return undefined;
+    if (!isObj(v)) {
+      problems.push("recording.storage: must be an object");
+      return undefined;
+    }
+    const type = v.type;
+    if (type !== "s3" && type !== "dir") {
+      problems.push('recording.storage.type: must be "s3" or "dir"');
+      return undefined;
+    }
+    const sec = "recording.storage";
+    const { o } = sub(rc, "recording", "storage", type === "s3" ? ["type", "endpoint", "region", "bucket", "accessKeyId", "secretAccessKey", "pathStyle", "prefix"] : ["type", "path", "prefix"]);
+    if (type === "dir") return Object.freeze({ type, path: str(o, sec, "path", undefined), prefix: prefixOf(o, sec) });
+    const bucket = str(o, sec, "bucket", undefined);
+    if (bucket !== "" && /[/\s]/.test(bucket)) problems.push(`${sec}.bucket: must not contain "/" or whitespace`);
+    return Object.freeze({
+      type,
+      endpoint: httpUrl(o, sec, "endpoint"),
+      region: str(o, sec, "region", undefined),
+      bucket,
+      accessKeyId: str(o, sec, "accessKeyId", undefined),
+      secretAccessKey: str(o, sec, "secretAccessKey", undefined),
+      pathStyle: bool(o, sec, "pathStyle"),
+      prefix: prefixOf(o, sec),
+    });
+  };
+  const storage = storageOf();
+  const recording: RecordingConfig = {
+    ...(storage === undefined ? {} : { storage }),
+    maxBufferBytes: int(rc, "recording", "maxBufferBytes", 1073741824, 16777216),
+    maxConcurrentUploads: int(rc, "recording", "maxConcurrentUploads", 64, 1, 1024),
+    retryTimeoutMs: int(rc, "recording", "retryTimeoutMs", 60000, 1000, MAX_TIMER_MS),
+    requestTimeoutMs: int(rc, "recording", "requestTimeoutMs", 15000, 1000, MAX_TIMER_MS),
+    indexIntervalMs: int(rc, "recording", "indexIntervalMs", 60000, 1000, MAX_TIMER_MS),
+  };
+
   if (problems.length > 0) throw new ConfigError(problems);
 
   return Object.freeze({
@@ -479,5 +565,6 @@ export function parseConfig(raw: unknown): Config {
     metrics: Object.freeze(metrics),
     log: Object.freeze(log),
     transcode: Object.freeze(transcode),
+    recording: Object.freeze(recording),
   });
 }

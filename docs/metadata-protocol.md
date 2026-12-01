@@ -68,6 +68,9 @@ hint:          { type, ver, connectionId, rendition, msn, index, uri }
 segment_end:   { type, ver, connectionId, rendition, msn, durationSec, bitrate, frameRate, gap?, uri,
                  mediaSequence, discontinuitySequence }
 closed:        { type, ver, connectionId }
+recording_init:    { type, connectionId, streamId, rseq, rendition, version, key }
+recording_segment: { type, connectionId, streamId, rseq, rendition, msn, status, key?, initVersion, discontinuity,
+                     programDateTime, durationSec }
 ```
 
 | Field | Meaning |
@@ -93,6 +96,7 @@ closed:        { type, ver, connectionId }
 | `discontinuity` | The segment follows a codec or parameter change or a source timestamp jump (`EXT-X-DISCONTINUITY`). `initVersion` is new only when the codec configuration changed; after a timestamp jump alone it stays the same. After a timestamp jump `programDateTime` is re-anchored to wall-clock time. Write `EXT-X-MAP` at every discontinuity |
 | `hint` | The next part (`EXT-X-PRELOAD-HINT`); `null` when none. A `part` equal to the hint, and `closed`, clear it |
 | `ended` / `closed` | The connection ended; every rendition's playlist gets `EXT-X-ENDLIST` |
+| `recording_*` | Recording notifications (§10). They have no `ver` |
 
 Multivariant playlist (as the engine's `master.m3u8`): one `EXT-X-STREAM-INF` per rendition that has output and is not removed, with `BANDWIDTH` = the highest `bitrate` of its complete segments, else `targetBitrate`, else the bitrate of its emitted parts; `CODECS` and `RESOLUTION` from its latest init; `FRAME-RATE` as above; URI `<rendition base relative to the connection base>llhls.m3u8`. The reference implementation (§9) renders it.
 
@@ -104,7 +108,7 @@ Multivariant playlist (as the engine's `master.m3u8`): one `EXT-X-STREAM-INF` pe
 - Another message of that connection with `ver ≤ lastVer` is already contained; ignore it for state (a `closed` still marks the connection ended).
 - `ver = lastVer + 1`: apply it.
 - `ver > lastVer + 1` happens only for `closed` (the connection's state was removed while the engine was coalescing): mark the connection ended. Any other gap is an error; re-subscribe.
-- A message for a connection that has no state yet (no `stream` received) never happens.
+- A message for a connection that has no state yet (no `stream` received) never happens, except the `recording_*` messages (§10), which are outside the `ver` sequence.
 - One `ver` sequence covers all renditions of a connection. Nothing of a rendition is sent before its first segment; a rendition other than `"0"` then appears with `rendition_added`, `init` and `segment_start` with consecutive `ver`s. Rendition `"0"` comes with the `stream` message and has no `rendition_added`.
 
 Applying the messages to an empty state reproduces the engine's playlist state.
@@ -125,3 +129,27 @@ When the engine has written nothing for `heartbeatIntervalMs` (from `hello`), it
 ## 9. Reference implementation
 
 `examples/playlist-builder/state.mjs` applies the messages and renders the LL-HLS media playlists of every rendition and the multivariant playlist; `examples/playlist-builder/server.mjs` serves them.
+
+## 10. Recording
+
+A connection whose admission hook response had `"record": true` is uploaded to object storage. Its `recording_*` messages report each upload as it settles. They are for timely updates only. Like other messages they are dropped while the engine coalesces (§6), they are not part of a snapshot, and they continue after `closed` and after the connection's state is removed, until every segment is settled. The **index objects** in storage are the complete record.
+
+| Field | Meaning |
+|---|---|
+| `rseq` | Per connection, consecutive from 1 over its `recording_*` messages. A gap means messages were missed: read the index objects |
+| `key` | Full object key (storage prefix included). Media keys are `<prefix>` + the connection-scoped relative path of the live output (`live/<cid>/[r<id>/]init-<v>.mp4`, `…/seg-<msn>.m4s`) |
+| `recording_init` | An init segment was uploaded |
+| `status` | `uploaded` (object at `key`), `dropped` (the upload failed, the memory limit was hit, its init failed, or the engine exited; no object), `gap` (a gap segment, R5.15; no object) |
+| `initVersion`, `discontinuity`, `programDateTime`, `durationSec` | As in `segment_start` / `segment_end` |
+
+Index objects `<prefix>live/<connectionId>/index-<seq>.json` (`seq` from 0) each list the entries settled since the previous index object:
+
+```text
+{ version: 1, nodeId, bootId, connectionId, streamId, seq, complete, total?,
+  inits:    [ { rendition, version, key } ],
+  segments: [ { rendition, msn, status, key?, initVersion, discontinuity, programDateTime, durationSec } ] }
+```
+
+- Read every `index-*.json` of the connection and take the union, deduplicated by `(rendition, msn)` for segments and `(rendition, version)` for inits. The `seq` numbers can have holes, because an index write that failed is not retried under the same number and its entries go into the next one.
+- The recording is complete when an index with `complete: true` exists and the union has `total` segment entries. Without it (engine crash, or the final index could not be written) the recording is incomplete.
+- To build a VOD or DVR playlist of a rendition, order its segments by `msn`. Write `EXT-X-MAP` with the init of `initVersion` at the first segment and at every `discontinuity` or init change, `EXT-X-DISCONTINUITY` where flagged, `EXT-X-PROGRAM-DATE-TIME` from `programDateTime` (epoch ms), `EXTINF` from `durationSec`, and `EXT-X-GAP` for `dropped` and `gap` entries. Codec, resolution and rendition roles come from the `stream` and `init` messages of the live connection, or from the init objects.

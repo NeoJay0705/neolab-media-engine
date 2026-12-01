@@ -11,6 +11,7 @@ import { createMediaPipeline } from "./media/pipeline.js";
 import { MetadataHub } from "./metadata/index.js";
 import { createReloader } from "./reload/index.js";
 import { Credentials } from "./reload/credentials.js";
+import { Recorder, createObjectStore } from "./recording/index.js";
 import { createRtmpServer } from "./rtmp/server.js";
 import { checkEncoderAtStart, createTranscodeRuntime, pipelineTranscode } from "./transcode/index.js";
 import { loadAllTls } from "./tls/index.js";
@@ -42,7 +43,7 @@ async function run(config: Config, configPath: string): Promise<void> {
 
   // P4 design §3, §4: absent when disabled, so the hot paths pay nothing.
   const metrics = config.metrics.enabled
-    ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics(), maxStreams: () => rtmp.maxStreams(), transcode: { inUse: () => transcode.capacity.inUse, limit: () => transcode.capacity.limit } })
+    ? createEngineMetrics({ connections: () => rtmp.connectionCount(), drainMode: () => drain.mode, subscriptions: () => metadata.subscriptionMetrics(), maxStreams: () => rtmp.maxStreams(), transcode: { inUse: () => transcode.capacity.inUse, limit: () => transcode.capacity.limit }, ...(config.recording.storage === undefined ? {} : { recording: { bufferBytes: () => recorder?.bufferBytes() ?? 0, limitBytes: () => config.recording.maxBufferBytes } }) })
     : undefined;
   // Design §4.1: node_up is queued first (seq 1); the sender starts only after every listener is bound.
   const events = new EventSender(config.events, { nodeId: config.nodeId, bootId, secret: () => credentials.current.hookSecret, logger, ...(metrics === undefined ? {} : { onDropped: metrics.eventsDropped, onDeliveryFailed: metrics.eventDeliveryFailed }) });
@@ -51,7 +52,39 @@ async function run(config: Config, configPath: string): Promise<void> {
   const store = new HlsStore({ hls: config.hls, logger });
   // P3 design §6: the hub observes the store before any listener starts.
   const metadata = new MetadataHub({ nodeId: config.nodeId, bootId, metadata: config.metadata, store, logger });
-  store.setObserver(metadata);
+  // P10 D1: with storage configured, the recorder observes the same store; ONE observer calls the hub, then the recorder.
+  const recorder = config.recording.storage === undefined
+    ? undefined
+    : new Recorder({
+        store,
+        objectStore: createObjectStore(config.recording.storage),
+        prefix: config.recording.storage.prefix,
+        recording: config.recording,
+        nodeId: config.nodeId,
+        bootId,
+        notify: (connectionId, streamId, message) => metadata.recording(connectionId, streamId, message),
+        onDropped: () => metrics?.recordingSegmentDropped(),
+        onUploadFailure: () => metrics?.recordingUploadFailure(),
+        logger,
+      });
+  // Each target in its own try/catch: an error in one must not skip the other.
+  const guarded = (what: string, fn: () => void): void => {
+    try {
+      fn();
+    } catch (e) {
+      logger.error("store observer failed", { target: what, error: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  store.setObserver({
+    change: (connectionId, streamId, ver, change) => {
+      guarded("metadata", () => metadata.change(connectionId, streamId, ver, change));
+      if (recorder !== undefined) guarded("recorder", () => recorder.change(connectionId, streamId, ver, change));
+    },
+    removed: (connectionId, streamId) => {
+      guarded("metadata", () => metadata.removed(connectionId, streamId));
+      if (recorder !== undefined) guarded("recorder", () => recorder.removed(connectionId, streamId));
+    },
+  });
   const http = createHttpServer({ config, logger, store, credentials, ...(metrics === undefined ? {} : { metrics }), ...(tls.http === undefined ? {} : { tls: tls.http }) });
   const drain = new DrainState((mode) => rtmp.setDraining(mode !== null));
   const rtmp = createRtmpServer({
@@ -64,6 +97,7 @@ async function run(config: Config, configPath: string): Promise<void> {
     ...(tls.rtmps === undefined ? {} : { tls: tls.rtmps }),
     transcodeCapacity: transcode.capacity,
     sinkFactory: (info, ctl) => {
+      if (info.record === true) recorder?.track(info.connectionId, info.streamId); // before the pipeline can produce changes
       const output = store.output(info.connectionId, info.streamId);
       const t = pipelineTranscode(transcode, info);
       return createMediaPipeline({ hls: config.hls, timestampToleranceMs: config.rtmp.timestampToleranceMs, timestampJumpMs: config.rtmp.timestampJumpMs, logger: logger.child({ connectionId: info.connectionId, streamId: info.streamId }), output, addRendition: output.addRendition, ...(t === undefined ? {} : { transcode: t }) }, ctl);
@@ -74,6 +108,7 @@ async function run(config: Config, configPath: string): Promise<void> {
       recovered: (s) => events.recovered(s),
       closed: (s, reason) => {
         events.closed(s, reason);
+        if (recorder !== undefined) guarded("recorder", () => recorder.closed(s.connectionId));
         metrics?.connectionClosed(reason);
         checkDrained();
       },
@@ -105,6 +140,7 @@ async function run(config: Config, configPath: string): Promise<void> {
     logger.info("engine stopping");
     transcode.probe.stop();
     try {
+      await recorder?.close(config.shutdown.recordingFlushTimeoutMs); // P10 D11: before the metadata flush, which delivers the drop notifications
       await metadata.close(config.shutdown.flushTimeoutMs); // P3 design §6.2 step 4a: before the listeners close
       await Promise.all([http.close(), control.close(), rtmp.close(), ...(metricsServer === undefined ? [] : [metricsServer.close()])]);
       await events.flush(config.shutdown.flushTimeoutMs);

@@ -17,8 +17,8 @@ export type HookDenyDetail =
   | "hook_invalid"
   | "hook_denied";
 
-/** `transcode`: the validated ladder (P9 D19), empty when none was requested. */
-export type HookResult = { allowed: true; streamId: string; transcode: readonly LadderEntry[] } | { allowed: false; detail: HookDenyDetail };
+/** `transcode`: the validated ladder (P9 D19), empty when none was requested. `record`: R4.9 (absent = false). */
+export type HookResult = { allowed: true; streamId: string; transcode: readonly LadderEntry[]; record: boolean } | { allowed: false; detail: HookDenyDetail };
 
 /** D19 limits. */
 const MAX_LADDER = 8;
@@ -83,7 +83,8 @@ export async function callHook(cfg: HookConfig, req: HookRequest, signal?: Abort
       if (ladder === undefined) return deny("hook_invalid");
       transcode = ladder;
     }
-    return { allowed: true, streamId: b.streamId, transcode };
+    if (b.record !== undefined && typeof b.record !== "boolean") return deny("hook_invalid");
+    return { allowed: true, streamId: b.streamId, transcode, record: b.record === true };
   } catch (e) {
     const name = typeof e === "object" && e !== null ? (e as { name?: unknown }).name : undefined;
     return deny(timeout.aborted || name === "TimeoutError" ? "hook_timeout" : "hook_unreachable");

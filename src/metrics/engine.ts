@@ -28,6 +28,8 @@ export interface EngineMetricSources {
   maxStreams?(): number | undefined;
   /** P9 (R10.6): transcoding capacity in use and its effective limit (0 while the encoder is unusable). Absent: both gauges read 0. */
   transcode?: { inUse(): number; limit(): number };
+  /** P10 (R10.6): recording buffer bytes in use and the configured limit. Absent (recording disabled): both gauges read 0. */
+  recording?: { bufferBytes(): number; limitBytes(): number };
 }
 
 export interface EngineMetrics {
@@ -58,6 +60,10 @@ export interface EngineMetrics {
   readonly transcoderFailure: () => void;
   /** A transcoder session was restarted (P9 design §5; incremented by T8). */
   readonly transcoderRestart: () => void;
+  /** A recorded segment was dropped (P10 §4). */
+  readonly recordingSegmentDropped: () => void;
+  /** One failed recording upload attempt, media or index (P10 §4). */
+  readonly recordingUploadFailure: () => void;
 }
 
 const MEMORY_TYPES = { rss: "rss", heap_used: "heapUsed", heap_total: "heapTotal", external: "external", array_buffers: "arrayBuffers" } as const;
@@ -100,6 +106,10 @@ export function createEngineMetrics(src: EngineMetricSources): EngineMetrics {
   registry.collected("gauge", "engine_transcode_encoders_limit", "Effective transcoding encoder limit (0 for encoder none or while the encoder probe fails).", () => one(src.transcode?.limit() ?? 0));
   const transcoderFailures: Counter = registry.counter("engine_transcoder_failures_total", "Transcoder session failures.");
   const transcoderRestarts: Counter = registry.counter("engine_transcoder_restarts_total", "Transcoder session restarts.");
+  const recordingDropped: Counter = registry.counter("engine_recording_segments_dropped_total", "Recorded segments dropped (retry limit, memory limit or shutdown).");
+  const recordingFailures: Counter = registry.counter("engine_recording_upload_failures_total", "Failed recording upload attempts (media and index objects).");
+  registry.collected("gauge", "engine_recording_buffer_bytes", "Bytes held in memory for recording uploads (0 when recording is disabled).", () => one(src.recording?.bufferBytes() ?? 0));
+  registry.collected("gauge", "engine_recording_buffer_limit_bytes", "Configured recording.maxBufferBytes (0 when recording is disabled).", () => one(src.recording?.limitBytes() ?? 0));
   const bump = (m: Map<string, number>, k: string): void => void m.set(k, (m.get(k) ?? 0) + 1);
 
   registry.collected("counter", "engine_event_loop_active_seconds_total", "Event loop active time.", () => one(performance.eventLoopUtilization().active / 1000));
@@ -141,6 +151,8 @@ export function createEngineMetrics(src: EngineMetricSources): EngineMetrics {
     configReload: (result) => bump(reloads, result),
     transcoderFailure: () => transcoderFailures.inc(),
     transcoderRestart: () => transcoderRestarts.inc(),
+    recordingSegmentDropped: () => recordingDropped.inc(),
+    recordingUploadFailure: () => recordingFailures.inc(),
     httpResponse: (listener, code) => {
       const k = `${listener} ${code}`;
       const r = responses.get(k);
