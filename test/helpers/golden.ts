@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { cpus } from "node:os";
 import { relative } from "node:path";
 import { afterAll, afterEach, expect } from "vitest";
 import type { PipelineOutput } from "../../src/media/pipeline.js";
@@ -81,13 +82,15 @@ export function goldenTap(inner: PipelineOutput): PipelineOutput {
 }
 
 /**
- * The inputs are FFmpeg-encoded at test time, so the hashes hold only for the FFmpeg build that recorded them
- * (`$ffmpeg` key); with another build the comparison is skipped.
+ * The inputs are FFmpeg-encoded at test time, so the hashes hold only for the FFmpeg build and the CPU model
+ * that recorded them (`$ffmpeg` and `$cpu` keys; the encoder output differs between CPUs); otherwise the comparison is skipped.
  */
 const FFMPEG_KEY = "$ffmpeg";
+const CPU_KEY = "$cpu";
 const ffmpegVersion = (): string => spawnSync("ffmpeg", ["-version"], { encoding: "utf8" }).stdout?.split("\n")[0]?.trim() ?? "";
-let sameFfmpeg: boolean | undefined;
-const verifying = (): boolean => (sameFfmpeg ??= readGolden()[FFMPEG_KEY]?.[0] === ffmpegVersion());
+const cpuModel = (): string => cpus()[0]?.model.trim() ?? "";
+let sameMachine: boolean | undefined;
+const verifying = (): boolean => (sameMachine ??= readGolden()[FFMPEG_KEY]?.[0] === ffmpegVersion() && readGolden()[CPU_KEY]?.[0] === cpuModel());
 
 const readGolden = (): Record<string, string[]> => (existsSync(GOLDEN_PATH) ? (JSON.parse(readFileSync(GOLDEN_PATH, "utf8")) as Record<string, string[]>) : {});
 
@@ -115,7 +118,7 @@ afterEach(() => {
 afterAll(() => {
   const file = relative(ROOT, expect.getState().testPath ?? "");
   if (RECORD) {
-    const all: Record<string, string[]> = { ...readGolden(), ...recorded, [FFMPEG_KEY]: [ffmpegVersion()] };
+    const all: Record<string, string[]> = { ...readGolden(), ...recorded, [FFMPEG_KEY]: [ffmpegVersion()], [CPU_KEY]: [cpuModel()] };
     const sorted = Object.fromEntries(Object.keys(all).sort().map((k) => [k, all[k]!]));
     writeFileSync(GOLDEN_PATH, `${JSON.stringify(sorted, null, 1)}\n`);
     return;
