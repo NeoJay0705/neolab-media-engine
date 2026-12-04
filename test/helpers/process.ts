@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startHookServer } from "../../examples/hook-server/server.mjs";
 import { HOOK_SECRET, killChildren, spawnFfmpeg, STREAM_KEY, waitFor, type Ffmpeg } from "./harness.js";
+import { engineCmd } from "./engine-cmd.js";
 
 /** Process-level helpers: spawn dist/main.js with a hook server and an event receiver (extracted from p2-process.test.ts). */
 
@@ -119,7 +120,7 @@ export async function startNode(o: NodeOptions): Promise<Node> {
 }
 
 export function spawnNode(cfg: string): Node {
-  const proc = spawn("node", ["dist/main.js", "--config", cfg], { stdio: ["ignore", "pipe", "pipe"] });
+  const proc = spawn(...engineCmd("--config", cfg), { stdio: ["ignore", "pipe", "pipe"] });
   children.add(proc);
   let out = "";
   let err = "";

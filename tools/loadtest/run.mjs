@@ -1,7 +1,7 @@
 // Load-test orchestrator (P4 design §5.5). Usage: npm run loadtest -- --mode smoke|capacity|nt|profile [options]
 // See tools/loadtest/README.md. Output: .tmp/loadtest/<timestamp>-<mode>/{results.json,summary.md,engine*.log,...}.
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -77,6 +77,10 @@ function parseProm(text) {
   return out;
 }
 
+/** Engine executable under test: `ENGINE_BIN` (a non-Node engine, started as `ENGINE_BIN --config <cfg>`) or the Node engine `node dist/main.js`. */
+const ENGINE_BIN = process.env.ENGINE_BIN || undefined;
+const engineCommandText = () => (ENGINE_BIN !== undefined ? ENGINE_BIN : "node dist/main.js");
+
 async function scrape(port) {
   const t = performance.now();
   const r = await fetch(`http://127.0.0.1:${port}/metrics`);
@@ -86,13 +90,15 @@ async function scrape(port) {
     if (!m.has(k)) throw new Error(`metric ${k} missing`);
     return m.get(k);
   };
+  // The event-loop metrics are Node-only: optional (null when absent).
+  const optional = (k) => (m.has(k) ? m.get(k) : null);
   return {
     t: (t + performance.now()) / 2000,
     connections: need("engine_rtmp_connections"),
     ingestBytes: need("engine_ingest_bytes_total"),
     outputBytes: need("engine_output_bytes_total"),
-    active: need("engine_event_loop_active_seconds_total"),
-    idle: need("engine_event_loop_idle_seconds_total"),
+    active: optional("engine_event_loop_active_seconds_total"),
+    idle: optional("engine_event_loop_idle_seconds_total"),
     cpuSeconds: need("engine_process_cpu_seconds_total"),
     rss: need('engine_memory_bytes{type="rss"}'),
   };
@@ -273,7 +279,12 @@ async function runEngine(env, plan) {
     result.engine_log = logPath.slice(REPO_ROOT.length + 1);
     const logFd = openSync(logPath, "w");
     const nodeArgs = plan.profile ? ["--cpu-prof", `--cpu-prof-dir=${runDir}`] : [];
-    engine = track(spawnPinned(cpus.engine, process.execPath, [...nodeArgs, join(REPO_ROOT, "dist", "main.js"), "--config", cfgPath], { stdio: ["ignore", logFd, logFd], cwd: REPO_ROOT, fdLimit }));
+    const engineSpawn = { stdio: ["ignore", logFd, logFd], cwd: REPO_ROOT, fdLimit };
+    engine = track(
+      ENGINE_BIN !== undefined
+        ? spawnPinned(cpus.engine, ENGINE_BIN, ["--config", cfgPath], engineSpawn)
+        : spawnPinned(cpus.engine, process.execPath, [...nodeArgs, join(REPO_ROOT, "dist", "main.js"), "--config", cfgPath], engineSpawn),
+    );
     closeSync(logFd);
     let engineExited = false;
     void engine.exit.then(() => (engineExited = true));
@@ -380,7 +391,10 @@ async function runEngine(env, plan) {
         const ids1 = (await listConnections()).map((c) => c.connectionId).sort();
 
         const seconds = m1.t - m0.t;
-        const eluEngine = (m1.active - m0.active) / (m1.active - m0.active + (m1.idle - m0.idle));
+        // Engine CPU utilization (both engines): delta engine_process_cpu_seconds_total / delta t of the two scrapes. Decides saturation.
+        const engineCpu = (m1.cpuSeconds - m0.cpuSeconds) / seconds;
+        // Engine ELU (Node engine only; informational, decides nothing).
+        const eluEngine = m0.active !== null && m0.idle !== null && m1.active !== null && m1.idle !== null ? (m1.active - m0.active) / (m1.active - m0.active + (m1.idle - m0.idle)) : null;
         const ingestMbps = ((m1.ingestBytes - m0.ingestBytes) * 8) / seconds / 1e6;
         const outputMbps = ((m1.outputBytes - m0.outputBytes) * 8) / seconds / 1e6;
         const expectedIngestMbps = (count * sample.totalBitrateBps) / 1e6;
@@ -399,7 +413,7 @@ async function runEngine(env, plan) {
         if (subRep.elu > 0.8) invalid.push(`subscriber ELU ${round(subRep.elu)} > 0.8`);
         if (toolUtil > 0.9) invalid.push(`tool CPU utilization ${round(toolUtil)} > 0.9`);
         const saturated = [];
-        if (eluEngine > 0.8) saturated.push(`engine ELU ${round(eluEngine)} > 0.8`);
+        if (engineCpu > 0.8) saturated.push(`engine CPU ${round(engineCpu)} > 0.8`);
         if (p99 !== null && p99 > 500) saturated.push(`lateness p99 ${p99} ms > 500 ms`);
         if (lateness.length === 0) saturated.push("no part received in the window");
         if (ctx.publisherExits.length > 0) saturated.push(`publisher exited: ${JSON.stringify(ctx.publisherExits[0])}`);
@@ -417,8 +431,9 @@ async function runEngine(env, plan) {
           inputs: { streams: count, warmup_s: opts.warmup, measure_s: opts.measure, part_target_ms: PART_TARGET_MS, batch_max_messages: plan.n, batch_max_wait_ms: plan.t, viewer_procs: viewers.length },
           window: { start: startIso, end: endIso, seconds: round(seconds) },
           engine: {
-            elu: round(eluEngine),
-            cpu_util_process: round((m1.cpuSeconds - m0.cpuSeconds) / seconds),
+            cpu_util: round(engineCpu),
+            elu: eluEngine === null ? null : round(eluEngine),
+            cpu_util_process: round(engineCpu),
             cpu_util_proc_stat: round(engineUtil),
             ingest_mbps: round(ingestMbps),
             ingest_expected_mbps: round(expectedIngestMbps),
@@ -493,10 +508,11 @@ function summaryMd(res) {
   L.push(`# Load test ${res.mode} (${res.started_at})`, "");
   L.push(`- Sample: ${res.sample.totalBitrateBps / 1e6} Mbps total (video ${res.sample.videoBitrateBps / 1e6} Mbps), ${res.sample.durationS} s loop`);
   L.push(`- CPUs: engine ${res.cpus.engine}, tools ${res.cpus.tools} (engine siblings excluded: ${res.cpus.engine_siblings})`);
+  L.push(`- Engine command: ${res.engine_command}`);
   L.push(`- Options: ${JSON.stringify(res.options)}`, "");
   for (const run of res.runs) {
     L.push(`## Engine run ${run.label || "main"} (N=${run.n}, T=${run.t})`, "");
-    L.push("| streams | outcome | engine ELU | ingest Mbps (expected) | output Mbps | parts (expected) | viewer errors | lateness p50/p99/max ms | sub batches/s | msgs/s | mean/max batch | tool ELU max | tool CPU | RSS MB |");
+    L.push("| streams | outcome | engine CPU | ingest Mbps (expected) | output Mbps | parts (expected) | viewer errors | lateness p50/p99/max ms | sub batches/s | msgs/s | mean/max batch | tool ELU max | tool CPU | RSS MB |");
     L.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for (const s of run.steps) {
       if (s.engine === undefined) {
@@ -505,7 +521,7 @@ function summaryMd(res) {
       }
       const l = s.viewers.lateness_ms;
       L.push(
-        `| ${s.streams} | ${s.outcome} | ${s.engine.elu} | ${s.engine.ingest_mbps} (${s.engine.ingest_expected_mbps}) | ${s.engine.output_mbps} | ${s.viewers.parts_received} (${s.viewers.parts_expected}) | ${s.viewers.errors} | ${l.p50}/${l.p99}/${l.max} | ${s.subscriber.batches_per_s} | ${s.subscriber.messages_per_s} | ${s.subscriber.mean_batch}/${s.subscriber.max_batch} | ${s.tools.node_elu_max} | ${s.tools.cpu_util} | ${round(s.engine.rss_bytes_end / 1e6)} |`,
+        `| ${s.streams} | ${s.outcome} | ${s.engine.cpu_util} | ${s.engine.ingest_mbps} (${s.engine.ingest_expected_mbps}) | ${s.engine.output_mbps} | ${s.viewers.parts_received} (${s.viewers.parts_expected}) | ${s.viewers.errors} | ${l.p50}/${l.p99}/${l.max} | ${s.subscriber.batches_per_s} | ${s.subscriber.messages_per_s} | ${s.subscriber.mean_batch}/${s.subscriber.max_batch} | ${s.tools.node_elu_max} | ${s.tools.cpu_util} | ${round(s.engine.rss_bytes_end / 1e6)} |`,
       );
     }
     L.push("");
@@ -538,6 +554,7 @@ async function main() {
   const o = parseArgs(process.argv.slice(2), Object.fromEntries(Object.keys(OPTIONS).map((k) => [k, 1])));
   const mode = o.mode ?? "smoke";
   if (!["smoke", "capacity", "nt", "profile"].includes(mode)) throw new Error(`--mode must be one of smoke, capacity, nt, profile\n${Object.entries(OPTIONS).map(([k, v]) => `  --${k}  ${v}`).join("\n")}`);
+  if (mode === "profile" && ENGINE_BIN !== undefined) throw new Error("--mode profile needs the Node engine (--cpu-prof) and cannot be used with ENGINE_BIN set");
   const smoke = mode === "smoke";
   const opts = {
     warmup: intArg(o, "warmup", smoke ? 5 : 20, 0),
@@ -557,7 +574,18 @@ async function main() {
   else plans = [{ label: "", n, t, steps: [intArg(o, "streams", undefined)], profile: true }];
   const maxStreams = Math.max(...plans.flatMap((p) => p.steps));
 
-  if (!existsSync(join(REPO_ROOT, "dist", "main.js"))) throw new Error("dist/main.js is missing: run `npm run build` first");
+  if (ENGINE_BIN === undefined) {
+    if (!existsSync(join(REPO_ROOT, "dist", "main.js"))) throw new Error("dist/main.js is missing: run `npm run build` first");
+  } else {
+    let ok = false;
+    try {
+      ok = statSync(ENGINE_BIN).isFile();
+      accessSync(ENGINE_BIN, constants.X_OK);
+    } catch {
+      ok = false;
+    }
+    if (!ok) throw new Error(`ENGINE_BIN ${ENGINE_BIN} does not exist or is not an executable file`);
+  }
   const cpus = planCpus(opts.engineCpu);
   pinSelf(cpus.tools);
   const need = 4 * maxStreams + 1024;
@@ -578,6 +606,7 @@ async function main() {
     mode,
     started_at: startedAt.toISOString(),
     options: { ...o },
+    engine_command: engineCommandText(),
     sample,
     cpus: { engine: formatCpuList(cpus.engine), tools: formatCpuList(cpus.tools), engine_siblings: formatCpuList(cpus.engineSiblings) },
     runs: [],

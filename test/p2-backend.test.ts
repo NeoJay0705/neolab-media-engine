@@ -8,6 +8,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { startHookServer } from "../examples/hook-server/server.mjs";
 import { attr, ffprobe, writeBuf } from "./helpers/e2e.js";
 import { HOOK_SECRET, killChildren, spawnFfmpeg, waitFor } from "./helpers/harness.js";
+import { engineCmd } from "./helpers/engine-cmd.js";
 
 /**
  * Process-level tests of the example backend against real `dist/main.js` processes
@@ -100,7 +101,7 @@ async function startNodeOnce(o: NodeOptions): Promise<Node> {
       metrics: { host: "127.0.0.1", port: 0 },
     }),
   );
-  const proc = spawn("node", ["dist/main.js", "--config", cfgPath], { stdio: ["ignore", "pipe", "pipe"] });
+  const proc = spawn(...engineCmd("--config", cfgPath), { stdio: ["ignore", "pipe", "pipe"] });
   nodes.add(proc);
   let out = "";
   let err = "";

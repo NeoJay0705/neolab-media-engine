@@ -2,6 +2,7 @@ import { rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { usingEngineBin } from "./helpers/engine-cmd.js";
 import { HOOK_SECRET, waitFor } from "./helpers/harness.js";
 import { Subscriber } from "./helpers/metadata.js";
 import { parseProm, type Prom } from "./helpers/prom.js";
@@ -50,7 +51,9 @@ async function scrapeUntil(env: Env, pred: (p: Prom) => boolean, label: string):
 
 const D = "engine_http_request_duration_seconds_count";
 const count = (p: Prom, listener: string, kind: string): number => p.get(D, { listener, kind }) ?? 0;
-const MEMORY = ["rss", "heap_used", "heap_total", "external", "array_buffers"];
+// With ENGINE_BIN set (non-Node engine) only `rss` is required (approved difference D1: no V8 heap / event-loop metrics).
+const MEMORY = usingEngineBin() ? ["rss"] : ["rss", "heap_used", "heap_total", "external", "array_buffers"];
+const INCREASING = ["engine_ingest_bytes_total", ...(usingEngineBin() ? [] : ["engine_event_loop_active_seconds_total", "engine_event_loop_idle_seconds_total"]), "engine_process_cpu_seconds_total"];
 
 async function get(base: string, path: string, init?: RequestInit): Promise<{ status: number; body: Buffer }> {
   const r = await fetch(`${base}${path}`, init);
@@ -71,8 +74,10 @@ describe("V3 metrics listener", () => {
     expect(first.headers["cache-control"]).toBe("no-store");
     const p0 = parseProm(first.text);
     expect(p0.get("engine_rtmp_connections")).toBe(0);
-    expect(p0.select("engine_memory_bytes").map((s) => s.labels.type)).toEqual(MEMORY);
-    for (const s of p0.select("engine_memory_bytes")) expect(s.value, s.labels.type).toBeGreaterThan(0);
+    // With ENGINE_BIN set only `rss` is checked (other types may be present or absent); otherwise exactly the five Node types.
+    const memory = p0.select("engine_memory_bytes").filter((s) => !usingEngineBin() || MEMORY.includes(s.labels.type!));
+    expect(memory.map((s) => s.labels.type)).toEqual(MEMORY);
+    for (const s of memory) expect(s.value, s.labels.type).toBeGreaterThan(0);
     expect(p0.select("engine_draining").map((s) => `${s.labels.mode}=${s.value}`)).toEqual(["none=1", "api=0", "signal=0"]);
     expect(p0.select("engine_metadata_subscription_coalescing")).toEqual([]);
     expect((await request(node.metrics, "GET", "/metrics?x=1")).status).toBe(200);
@@ -94,7 +99,7 @@ describe("V3 metrics listener", () => {
     const a = await scrapeUntil(env, (p) => p.get("engine_rtmp_connections") === 1, "connections 1");
     await sleep(700);
     const b = await scrape(env);
-    for (const name of ["engine_ingest_bytes_total", "engine_event_loop_active_seconds_total", "engine_event_loop_idle_seconds_total", "engine_process_cpu_seconds_total"]) {
+    for (const name of INCREASING) {
       expect(b.get(name)!, name).toBeGreaterThan(a.get(name)!);
     }
     expect(a.get("engine_ingest_bytes_total")!).toBeGreaterThan(0);

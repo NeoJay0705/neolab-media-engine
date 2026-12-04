@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { startHookServer } from "../examples/hook-server/server.mjs";
 import { ffprobe, writeBuf, attr } from "./helpers/e2e.js";
 import { HOOK_SECRET, killChildren, STREAM_KEY, waitFor } from "./helpers/harness.js";
+import { engineCmd } from "./helpers/engine-cmd.js";
 
 /** Process-level tests of dist/main.js: transport security (design §10: V8, V9, V10 certificate part). */
 
@@ -79,7 +80,7 @@ interface Node {
 function spawnNode(config: Record<string, unknown>): Node {
   const cfg = join(dir, `cfg-${Math.random().toString(36).slice(2)}.json`);
   writeFileSync(cfg, JSON.stringify({ nodeId: "node-tls", rtmp: { host: "127.0.0.1", port: 0 }, metrics: { host: "127.0.0.1", port: 0 }, ...config }));
-  const proc = spawn("node", ["dist/main.js", "--config", cfg], { stdio: ["ignore", "pipe", "pipe"] });
+  const proc = spawn(...engineCmd("--config", cfg), { stdio: ["ignore", "pipe", "pipe"] });
   children.add(proc);
   let out = "";
   let err = "";

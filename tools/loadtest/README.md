@@ -35,8 +35,10 @@ The sample `.tmp/loadtest/sample-1080p60.flv` (64 s) is generated on first use a
 ## Outcome of a step
 
 - `invalid`: a Node tool process ELU > 0.8, or tool-CPU utilization > 0.9 (the tools may be the limit).
-- `saturated`: engine ELU > 0.8; lateness p99 > 500 ms; a failed stream (publisher exit, `engine_rtmp_connections` or connection ids changed, viewer error, metadata subscription ended); ingest < 90 % of streams x sample bitrate.
+- `saturated`: engine CPU utilization > 0.8 (delta `engine_process_cpu_seconds_total` / delta t between the two window scrapes; the same rule for every engine); lateness p99 > 500 ms; a failed stream (publisher exit, `engine_rtmp_connections` or connection ids changed, viewer error, metadata subscription ended); ingest < 90 % of streams x sample bitrate. The engine ELU stays in the results (null when the engine does not export the event-loop metrics) but decides nothing.
 - `ok` otherwise.
+
+`ENGINE_BIN=/path/to/engine npm run loadtest -- ...` starts that executable as `ENGINE_BIN --config <cfg>` (pinned to the engine CPU) instead of `node dist/main.js`; it must exist and be executable, `--mode profile` is not available with it, and `dist/main.js` is not needed. The engine command used is recorded as `engine_command` in `results.json`. (`--mode transcode` only starts the executable the same way; its scrape still needs the Node-only event-loop metrics.)
 
 Exit code: 1 on an `invalid` step, an unclean engine exit or any error; in `smoke` also when a V5 check fails (outcome `ok`, ingest within 20 %, output > 0, parts >= 90 %, no viewer errors, lateness p99 < 150 ms, batches > 0, same connection ids, no `timestamp_decreasing`).
 

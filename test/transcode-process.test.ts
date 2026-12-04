@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { startHookServer } from "../examples/hook-server/server.mjs";
 import { HOOK_SECRET, killChildren, spawnFfmpeg, waitFor } from "./helpers/harness.js";
+import { engineCmd } from "./helpers/engine-cmd.js";
 import { hasNvenc } from "./helpers/nvenc.js";
 import { parseProm } from "./helpers/prom.js";
 
@@ -55,7 +56,7 @@ const failingFfmpeg = (): string => {
 };
 
 const runToExit = (cfg: string): { status: number | null; out: string } => {
-  const r = spawnSync("node", ["dist/main.js", "--config", cfg], { encoding: "utf8", timeout: 30000 });
+  const r = spawnSync(...engineCmd("--config", cfg), { encoding: "utf8", timeout: 30000 });
   return { status: r.status, out: r.stdout + r.stderr };
 };
 
@@ -65,7 +66,7 @@ interface Node {
   exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 }
 function start(cfg: string): Node {
-  const proc = spawn("node", ["dist/main.js", "--config", cfg], { stdio: ["ignore", "pipe", "pipe"] });
+  const proc = spawn(...engineCmd("--config", cfg), { stdio: ["ignore", "pipe", "pipe"] });
   children.add(proc);
   let out = "";
   proc.stdout!.on("data", (d: Buffer) => (out += d.toString()));

@@ -313,7 +313,10 @@ export async function runTranscode(argv) {
   const toolCpus = parseCpuList(o["tool-cpus"] ?? "0,1,8,9");
   const engineCpus = o["engine-cpus"] === undefined ? online.filter((c) => !toolCpus.includes(c)) : parseCpuList(o["engine-cpus"]);
   if (engineCpus.length === 0 || toolCpus.length === 0) throw new Error("no CPU left for the engine or the tools");
-  if (!existsSync(join(REPO_ROOT, "dist", "main.js"))) throw new Error("dist/main.js is missing: run `npm run build` first");
+  const engineBin = process.env.ENGINE_BIN || undefined; // non-Node engine executable; only the start is adapted (the scrape still needs the Node-only event-loop metrics)
+  if (engineBin === undefined) {
+    if (!existsSync(join(REPO_ROOT, "dist", "main.js"))) throw new Error("dist/main.js is missing: run `npm run build` first");
+  } else if (!existsSync(engineBin)) throw new Error(`ENGINE_BIN ${engineBin} does not exist`);
   spawnSync("taskset", ["-a", "-c", "-p", formatCpuList(toolCpus), String(process.pid)]);
   const need = 8 * Math.max(...counts) + 1024;
   let fdLimit;
@@ -411,7 +414,8 @@ export async function runTranscode(argv) {
     const logPath = join(runDir, "engine.log");
     res.engine_log = logPath;
     const logFd = openSync(logPath, "w");
-    engine = track(spawnPinned(engineCpus, process.execPath, [join(REPO_ROOT, "dist", "main.js"), "--config", cfgPath], { stdio: ["ignore", logFd, logFd], cwd: REPO_ROOT, fdLimit }));
+    const engineSpawn = { stdio: ["ignore", logFd, logFd], cwd: REPO_ROOT, fdLimit };
+    engine = track(engineBin !== undefined ? spawnPinned(engineCpus, engineBin, ["--config", cfgPath], engineSpawn) : spawnPinned(engineCpus, process.execPath, [join(REPO_ROOT, "dist", "main.js"), "--config", cfgPath], engineSpawn));
     closeSync(logFd);
     let engineExited = false;
     void engine.exit.then(() => (engineExited = true));

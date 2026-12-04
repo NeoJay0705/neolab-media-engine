@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { startHookServer } from "../examples/hook-server/server.mjs";
 import { HOOK_SECRET, killChildren, spawnFfmpeg, STREAM_KEY, waitFor } from "./helpers/harness.js";
+import { engineCmd } from "./helpers/engine-cmd.js";
 
-const run = (...args: string[]) => spawnSync("node", ["dist/main.js", ...args], { encoding: "utf8" });
+const run = (...args: string[]) => spawnSync(...engineCmd(...args), { encoding: "utf8" });
 const dir = mkdtempSync(join(tmpdir(), "main-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -56,7 +57,7 @@ describe("main wiring", () => {
   }
 
   function startMain(configPath: string): Main {
-    const proc = spawn("node", ["dist/main.js", "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn(...engineCmd("--config", configPath), { stdio: ["ignore", "pipe", "pipe"] });
     children.add(proc);
     let out = "";
     proc.stdout!.on("data", (d: Buffer) => (out += d.toString()));
