@@ -1,0 +1,84 @@
+import { isDeepStrictEqual } from "node:util";
+import type { Normalized } from "./normalize.js";
+
+/** Comparison of two normalized outputs: the first differing item per output kind. */
+
+export type Kind = "metadata" | "media" | "playlists" | "events" | "connections" | "logs";
+export const ALL_KINDS: Kind[] = ["metadata", "media", "playlists", "events", "connections", "logs"];
+
+const byName = (a: string, b: string): number => a.localeCompare(b, "en", { numeric: true });
+
+function firstSeqDiff(a: Record<string, unknown[]>, b: Record<string, unknown[]>): unknown {
+  for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort(byName)) {
+    const x = a[key] ?? [];
+    const y = b[key] ?? [];
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if (i >= x.length || i >= y.length || !isDeepStrictEqual(x[i], y[i])) {
+        return { key, index: i, lengthA: x.length, lengthB: y.length, A: i < x.length ? x[i] : "<absent>", B: i < y.length ? y[i] : "<absent>" };
+      }
+    }
+  }
+  return undefined;
+}
+
+const hex = (b: Buffer, from: number, to: number): string => b.subarray(Math.max(0, from), Math.max(0, to)).toString("hex");
+
+function firstMediaDiff(a: Normalized["media"], b: Normalized["media"]): unknown {
+  for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort(byName)) {
+    const x = a[key];
+    const y = b[key];
+    if (x === undefined || y === undefined) return { key, A: x === undefined ? "<absent>" : `status ${x.status}, ${x.bytes.length} bytes`, B: y === undefined ? "<absent>" : `status ${y.status}, ${y.bytes.length} bytes` };
+    if (x.status !== y.status) return { key, statusA: x.status, statusB: y.status };
+    if (!x.bytes.equals(y.bytes)) {
+      let off = 0;
+      const n = Math.min(x.bytes.length, y.bytes.length);
+      while (off < n && x.bytes[off] === y.bytes[off]) off++;
+      return { key, offset: off, lengthA: x.bytes.length, lengthB: y.bytes.length, hexA: hex(x.bytes, off - 16, off + 32), hexB: hex(y.bytes, off - 16, off + 32), hexWindow: `bytes ${Math.max(0, off - 16)}..${off + 32}` };
+    }
+  }
+  return undefined;
+}
+
+function firstPlaylistDiff(a: Normalized["playlists"], b: Normalized["playlists"]): unknown {
+  for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort(byName)) {
+    const x = a[key];
+    const y = b[key];
+    if (x === undefined || y === undefined) return { key, A: x === undefined ? "<absent>" : "present", B: y === undefined ? "<absent>" : "present" };
+    if (x.status !== y.status) return { key, statusA: x.status, statusB: y.status };
+    if (x.text !== y.text) {
+      const la = x.text.split("\n");
+      const lb = y.text.split("\n");
+      let i = 0;
+      while (i < la.length && i < lb.length && la[i] === lb[i]) i++;
+      return { key, line: i + 1, linesA: la.length, linesB: lb.length, A: la[i] ?? "<absent>", B: lb[i] ?? "<absent>" };
+    }
+  }
+  return undefined;
+}
+
+export interface CompareOptions {
+  kinds?: Kind[];
+  /** Events: only these types are compared (default all). */
+  eventTypes?: string[];
+}
+
+const onlyTypes = (rec: Record<string, unknown[]>, types: string[]): Record<string, unknown[]> =>
+  Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, v.filter((e) => types.includes((e as { type: string }).type))]));
+
+/** Differences by kind (empty object: identical). */
+export function compare(a: Normalized, b: Normalized, o: CompareOptions = {}): Partial<Record<Kind, unknown>> {
+  const out: Partial<Record<Kind, unknown>> = {};
+  for (const kind of o.kinds ?? ALL_KINDS) {
+    let d: unknown;
+    switch (kind) {
+      case "metadata": d = firstSeqDiff(a.metadata, b.metadata); break;
+      case "media": d = firstMediaDiff(a.media, b.media); break;
+      case "playlists": d = firstPlaylistDiff(a.playlists, b.playlists); break;
+      case "events": d = o.eventTypes ? firstSeqDiff(onlyTypes(a.events, o.eventTypes), onlyTypes(b.events, o.eventTypes)) : firstSeqDiff(a.events, b.events); break;
+      case "connections": d = isDeepStrictEqual(a.connections, b.connections) ? undefined : { A: a.connections, B: b.connections }; break;
+      case "logs": d = firstSeqDiff(a.logs, b.logs); break;
+    }
+    if (d !== undefined) out[kind] = d;
+  }
+  return out;
+}

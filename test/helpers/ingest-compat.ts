@@ -80,8 +80,11 @@ export function buildCompatPlan(tags: FlvTag[], o: CompatPlanOptions): ReplayIte
   return items;
 }
 
-/** Sends the items in (near) real time on message stream `streamId`; a batch of aggregated items goes out in one type-22 message when its last item is due. */
-export async function replay(client: RawRtmpClient, items: ReplayItem[], streamId: number, stop: () => boolean = () => false): Promise<{ plain: number; aggregates: number }> {
+/**
+ * Sends the items in (near) real time on message stream `streamId`; a batch of aggregated items goes out in one type-22 message when its last item is due.
+ * `speed` "max" sends without waiting between messages (yielding to the event loop now and then); the default 1 is real time.
+ */
+export async function replay(client: RawRtmpClient, items: ReplayItem[], streamId: number, stop: () => boolean = () => false, speed: 1 | "max" = 1): Promise<{ plain: number; aggregates: number }> {
   const t0 = performance.now();
   let plain = 0;
   let aggregates = 0;
@@ -90,8 +93,12 @@ export async function replay(client: RawRtmpClient, items: ReplayItem[], streamI
     let j = i + 1;
     if (first.agg !== undefined) while (j < items.length && items[j]!.agg === first.agg) j++;
     const last = items[j - 1]!;
-    const wait = t0 + last.at - performance.now();
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (speed === "max") {
+      if ((plain + aggregates) % 64 === 63) await new Promise((r) => setImmediate(r));
+    } else {
+      const wait = t0 + last.at - performance.now();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
     if (stop() || client.closed) throw new Error("connection closed during replay");
     if (first.agg === undefined) {
       client.sendMessage(first.type === 9 ? 7 : 6, first.type, streamId, first.ts, first.body);

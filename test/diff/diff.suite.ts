@@ -1,0 +1,239 @@
+/**
+ * Differential suite (rust-port M1, T2): the same RTMP input replayed to two engines, outputs compared byte for byte
+ * after normalization (see normalize.ts). Run with `npm run test:diff`; this file is not named *.test.ts on purpose, so
+ * `npm test` and `npm run test:e2e` never collect it.
+ *
+ * Environment: DIFF_ENGINE_A / DIFF_ENGINE_B  engine executables (unset: `node dist/main.js`)
+ *              DIFF_SPEED_A / DIFF_SPEED_B    replay speed per side: 1 (real time, default) or max
+ *              DIFF_CONFIG_B                  JSON deep-merged over engine B's config only
+ *              DIFF_OUT                       output directory (default .tmp/diff/<timestamp>/)
+ *              DIFF_SCENARIOS                 comma-separated scenario ids (default: all)
+ */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "vitest";
+import { startHookServer } from "../../examples/hook-server/server.mjs";
+import { armConnectionList, Collector, until } from "./collect.js";
+import { ALL_KINDS, compare, type CompareOptions } from "./compare.js";
+import { buildConfig, CONTROL_SECRET, HOOK_SECRET, startEngineProc, startReceiver, STREAM_ID, STREAM_KEY, writeJson, type Ev, type EngineProc } from "./engine.js";
+import * as inputs from "./inputs.js";
+import { normalize, sha1, type Normalized, type Raw } from "./normalize.js";
+import { PARAMS, type Speed } from "./params.js";
+import { runSession, type Session } from "./publish.js";
+
+interface SideCtx {
+  speed: Speed;
+  /** Runs one publish session; resolves when it ended (the end action is done). */
+  session(s: Session): Promise<void>;
+  /** Waits until `n` lifecycle `closed` events were received. */
+  waitClosed(n: number): Promise<void>;
+  /** Waits until the connection list was captured (after the first `ready` event). */
+  listCaptured(): Promise<void>;
+}
+
+interface Scenario {
+  id: string;
+  title: string;
+  /** Config overrides for both sides. */
+  config?: Record<string, unknown>;
+  /** Number of `closed` events to wait for. */
+  closed: number;
+  run(ctx: SideCtx): Promise<void>;
+  /**
+   * Generates the inputs (FFmpeg runs via spawnSync and blocks this process): done before any engine starts, because a blocked
+   * event receiver makes the engine's event delivery time out and retry (events.timeoutMs 3 s).
+   */
+  prepare(): void;
+  /** Skipped when either side replays at `max`. */
+  realTimeOnly?: boolean;
+  /** Capture GET /v1/connections after the first ready (default true). */
+  connList?: boolean;
+  compare?: CompareOptions;
+}
+
+const pub = (items: () => ReturnType<typeof inputs.S1>, o: Partial<Session> = {}): Scenario["run"] => (ctx) => ctx.session({ items: items(), end: "unpublish", ...o });
+
+const SCENARIOS: Scenario[] = [
+  { id: "S1", title: "H.264 1280x720 30 fps GOP 60, AAC 48 kHz stereo, 20 s", closed: 1, prepare: () => void inputs.S1(), run: pub(inputs.S1) },
+  { id: "S2", title: "H.264 60 fps with B-frames, AAC 44.1 kHz, 15 s", closed: 1, prepare: () => void inputs.S2(), run: pub(inputs.S2) },
+  { id: "S3", title: "30 fps -g 250 (~8.33 s segments), 20 s", closed: 1, prepare: () => void inputs.S3(), run: pub(inputs.S3) },
+  { id: "S4", title: "HE-AAC (type 5 configuration) on a mono source, 15 s", closed: 1, prepare: () => void inputs.S4(), run: pub(inputs.S4) },
+  {
+    id: "S5",
+    title: "ingest-compat plan (wrap, step, re-send, jump, restart, aggregates), digest handshake, AMF3",
+    config: { hls: { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 40 } },
+    closed: 1,
+    prepare: () => void inputs.S5(),
+    run: pub(inputs.S5, { digest: true }),
+  },
+  { id: "S6", title: "mid-stream resolution change 1280x720 -> 854x480", closed: 1, prepare: () => void inputs.S6(), run: pub(inputs.S6) },
+  { id: "S7", title: "variable frame gaps (20, 45, 33, 60, 25 ms), 20 s", closed: 1, prepare: () => void inputs.S7(), run: pub(inputs.S7) },
+  {
+    id: "S8",
+    title: "ends: unpublish, then socket destroy",
+    closed: 2,
+    prepare: () => void inputs.S1(),
+    run: async (ctx) => {
+      await ctx.session({ items: inputs.S1(), end: "unpublish" });
+      await ctx.waitClosed(1);
+      await ctx.session({ items: inputs.S1(), end: "destroy" });
+    },
+  },
+  {
+    id: "S9",
+    title: "errors (close only): pq, hlg, malformed tag, GOP > max, video codec, audio codec",
+    closed: 6,
+    prepare: () => Object.values(inputs.S9).forEach((f) => f()),
+    connList: false,
+    compare: { kinds: ["events", "logs"], eventTypes: ["closed"] },
+    run: async (ctx) => {
+      const list = [inputs.S9.pq, inputs.S9.hlg, inputs.S9.malformed, inputs.S9.gop600, inputs.S9.videoCodec, inputs.S9.audioCodec];
+      for (const [i, items] of list.entries()) {
+        await ctx.session({ items: items(), end: "server" });
+        await ctx.waitClosed(i + 1);
+      }
+    },
+  },
+  {
+    id: "S10",
+    title: "hls-e2e flows: video-only startup timeout; two connections with the same key",
+    config: { rtmp: { startupTimeoutMs: 3000 } },
+    closed: 3,
+    prepare: () => [inputs.S10VideoOnly, inputs.S10Small, inputs.S1].forEach((f) => f()),
+    realTimeOnly: true,
+    run: async (ctx) => {
+      await ctx.session({ items: inputs.S10VideoOnly(), end: "server" });
+      await ctx.waitClosed(1);
+      // Connection 2 (first ready; the connection list is captured), then connection 3 with the same key; 2 leaves first, 3 keeps producing.
+      const first = ctx.session({ items: inputs.S10Small(), end: "destroy" });
+      first.catch(() => undefined);
+      await ctx.listCaptured();
+      const second = ctx.session({ items: inputs.upTo(inputs.S1(), 12000), end: "unpublish" });
+      await first;
+      await ctx.waitClosed(2);
+      await second;
+    },
+  },
+];
+
+async function runSide(sc: Scenario, side: "A" | "B", hookPort: number, dir: string): Promise<Raw & { engine: EngineProc; eventBatches: Ev[][]; duplicateEvents: number; stop(): Promise<void> }> {
+  const bin = side === "A" ? PARAMS.binA : PARAMS.binB;
+  const speed = side === "A" ? PARAMS.speedA : PARAMS.speedB;
+  const receiver = await startReceiver();
+  const cfgPath = join(dir, `config-${side}.json`);
+  writeJson(cfgPath, buildConfig({ hookUrl: `http://127.0.0.1:${hookPort}/`, eventsUrl: receiver.url, ...(sc.config === undefined ? {} : { config: sc.config }), ...(side === "B" ? { extra: PARAMS.configB } : {}) }));
+  let engine: EngineProc | undefined;
+  let collector: Collector | undefined;
+  let list: ReturnType<typeof armConnectionList> | undefined;
+  const stop = async (): Promise<void> => {
+    list?.cancel();
+    collector?.close();
+    await engine?.kill();
+    await receiver.close();
+  };
+  try {
+    engine = await startEngineProc(bin, cfgPath);
+    collector = new Collector(engine);
+    await collector.subscribe();
+    const from = Date.now();
+    if (sc.connList !== false) list = armConnectionList(collector, receiver, CONTROL_SECRET);
+    const eng = engine;
+    const col = collector;
+    const ctx: SideCtx = {
+      speed,
+      session: async (s) => {
+        await runSession(eng.rtmp, speed, s, { beforeEnd: list === undefined ? async () => undefined : async () => void (await list!.done) });
+      },
+      waitClosed: (n) => until(() => receiver.events().filter((e) => e.type === "closed").length >= n, 60000, `${n} closed event(s) on ${side}`),
+      listCaptured: async () => {
+        if (list === undefined) throw new Error("connection list is disabled");
+        await list.done;
+      },
+    };
+    await sc.run(ctx);
+    await ctx.waitClosed(sc.closed);
+    await until(() => col.metaCids.every((c) => col.closedMeta.has(c)), 20000, `metadata closed for every connection on ${side}`);
+    await col.drainFetches();
+    const cids = [...new Set([...receiver.events().flatMap((e) => (typeof e.connectionId === "string" ? [e.connectionId] : [])), ...col.metaCids])];
+    await col.fetchPlaylists(cids);
+    if (col.fetchErrors.length > 0) throw new Error(`fetch errors on ${side}: ${col.fetchErrors.slice(0, 3).join("; ")}`);
+    const closeLogs = engine.logs().filter((l) => l.msg === "connection closed");
+    return { collector: col, events: receiver.events(), closeLogs, window: { from, to: Date.now() }, engine, eventBatches: receiver.batches, duplicateEvents: receiver.duplicates(), stop };
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+}
+
+function dump(dir: string, side: "A" | "B", n: Normalized, withMedia: boolean): void {
+  const d = join(dir, side);
+  mkdirSync(d, { recursive: true });
+  writeJson(join(d, "metadata.json"), n.metadata);
+  writeJson(join(d, "events.json"), n.events);
+  writeJson(join(d, "connections.json"), n.connections);
+  writeJson(join(d, "close-logs.json"), n.logs);
+  writeJson(join(d, "playlists.json"), n.playlists);
+  writeJson(join(d, "media-index.json"), Object.fromEntries(Object.entries(n.media).map(([k, v]) => [k, { status: v.status, bytes: v.bytes.length, sha1: sha1(v.bytes) }])));
+  if (withMedia) {
+    for (const [k, v] of Object.entries(n.media)) {
+      const p = join(d, "media", k.replace(/\//g, "_"));
+      mkdirSync(join(p, ".."), { recursive: true });
+      writeFileSync(p, v.bytes);
+    }
+  }
+}
+
+const skip = (sc: Scenario): string | undefined => {
+  if (PARAMS.only.length > 0 && !PARAMS.only.includes(sc.id)) return "not selected by DIFF_SCENARIOS";
+  if (sc.realTimeOnly === true && (PARAMS.speedA === "max" || PARAMS.speedB === "max")) return "real-time only scenario, a side replays at max speed";
+  return undefined;
+};
+
+describe("differential: engine A vs engine B", () => {
+  for (const sc of SCENARIOS) {
+    it.skipIf(skip(sc) !== undefined)(
+      `${sc.id} ${sc.title}`,
+      async () => {
+        const dir = join(PARAMS.out, sc.id);
+        mkdirSync(dir, { recursive: true });
+        sc.prepare();
+        const hook = await startHookServer({ secret: HOOK_SECRET, keys: { [STREAM_KEY]: STREAM_ID }, port: 0, host: "127.0.0.1" });
+        let sides: Array<Awaited<ReturnType<typeof runSide>>> = [];
+        try {
+          const settled = await Promise.allSettled([runSide(sc, "A", hook.port, dir), runSide(sc, "B", hook.port, dir)]);
+          sides = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+          const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+          if (rejected.length > 0) throw new Error(`scenario ${sc.id} failed to run: ${rejected.map((r) => String(r.reason instanceof Error ? r.reason.message : r.reason)).join(" | ")}`);
+          const [a, b] = sides as [typeof sides[number], typeof sides[number]];
+          const norm = (side: "A" | "B", r: (typeof sides)[number]): Normalized => {
+            try {
+              return normalize(r);
+            } catch (e) {
+              // Keep the raw material of a failed normalization (e.g. an unexpected event sequence) for the analysis.
+              writeJson(join(dir, `raw-${side}.json`), { eventBatches: r.eventBatches, closeLogs: r.closeLogs, messages: r.collector.messages.filter((m) => m.type !== "heartbeat"), stderr: r.engine.stderr() });
+              throw e;
+            }
+          };
+          const na = norm("A", a);
+          const nb = norm("B", b);
+          const diffs = compare(na, nb, sc.compare);
+          const kinds = sc.compare?.kinds ?? ALL_KINDS;
+          const header = { scenario: sc.id, title: sc.title, engineA: PARAMS.binA ?? "node dist/main.js", engineB: PARAMS.binB ?? "node dist/main.js", speedA: PARAMS.speedA, speedB: PARAMS.speedB, configB: PARAMS.configB, comparedKinds: kinds };
+          const failed = Object.keys(diffs).length > 0;
+          dump(dir, "A", na, failed);
+          dump(dir, "B", nb, failed);
+          if (failed) {
+            writeJson(join(dir, "report.json"), { ...header, result: "DIFFERENT", differences: diffs, countsA: na.counts, countsB: nb.counts, duplicateEventsIgnoredA: a.duplicateEvents, duplicateEventsIgnoredB: b.duplicateEvents });
+            throw new Error(`${sc.id}: outputs differ in ${Object.keys(diffs).join(", ")}; see ${join(dir, "report.json")}\n${JSON.stringify(diffs, null, 1).slice(0, 3000)}`);
+          }
+          writeJson(join(dir, "summary.json"), { ...header, result: "IDENTICAL", countsA: na.counts, countsB: nb.counts, duplicateEventsIgnoredA: a.duplicateEvents, duplicateEventsIgnoredB: b.duplicateEvents });
+          console.log(`[diff] ${sc.id} identical (speed A=${PARAMS.speedA} B=${PARAMS.speedB}) A=${JSON.stringify(na.counts)} B=${JSON.stringify(nb.counts)}`);
+        } finally {
+          await Promise.all(sides.map((s) => s.stop()));
+          await hook.close();
+        }
+      },
+      600000,
+    );
+  }
+});
