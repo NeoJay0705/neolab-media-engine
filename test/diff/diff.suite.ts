@@ -17,6 +17,7 @@ import { armConnectionList, Collector, until } from "./collect.js";
 import { ALL_KINDS, compare, type CompareOptions } from "./compare.js";
 import { buildConfig, CONTROL_SECRET, HOOK_SECRET, startEngineProc, startReceiver, STREAM_ID, STREAM_KEY, writeJson, type Ev, type EngineProc } from "./engine.js";
 import * as inputs from "./inputs.js";
+import * as m3 from "./inputs-m3.js";
 import { normalize, sha1, type Normalized, type Raw } from "./normalize.js";
 import { PARAMS, type Speed } from "./params.js";
 import { runSession, type Session } from "./publish.js";
@@ -52,6 +53,9 @@ interface Scenario {
 }
 
 const pub = (items: () => ReturnType<typeof inputs.S1>, o: Partial<Session> = {}): Scenario["run"] => (ctx) => ctx.session({ items: items(), end: "unpublish", ...o });
+
+/** Short segments for the multitrack scenarios (keyframes every second), as test/multitrack.test.ts. */
+const MT_HLS = { hls: { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 40 } };
 
 const SCENARIOS: Scenario[] = [
   { id: "S1", title: "H.264 1280x720 30 fps GOP 60, AAC 48 kHz stereo, 20 s", closed: 1, prepare: () => void inputs.S1(), run: pub(inputs.S1) },
@@ -112,6 +116,48 @@ const SCENARIOS: Scenario[] = [
       await first;
       await ctx.waitClosed(2);
       await second;
+    },
+  },
+  {
+    id: "S11",
+    title: "E-RTMP single track: enhanced avc1 (SequenceStart, CodedFrames, CodedFramesX, ModEx, Metadata without HDR) + enhanced mp4a, 10 s",
+    closed: 1,
+    prepare: () => void m3.S11(),
+    run: pub(m3.S11),
+  },
+  {
+    id: "S12",
+    title: "multitrack: two aligned H.264 tracks + audio tracks 0 and 1 (ignored), as OneTrack then ManyTracks packets",
+    config: MT_HLS,
+    closed: 2,
+    prepare: () => [m3.multitrackAligned("one"), m3.multitrackAligned("many")],
+    run: async (ctx) => {
+      await ctx.session({ items: m3.multitrackAligned("one"), end: "unpublish" });
+      await ctx.waitClosed(1);
+      await ctx.session({ items: m3.multitrackAligned("many"), end: "unpublish" });
+    },
+  },
+  {
+    id: "S13",
+    title: "multitrack: video track 1 with shifted keyframes is removed (rendition_removed), track 0 continues",
+    config: MT_HLS,
+    closed: 1,
+    prepare: () => void m3.multitrackMisaligned(),
+    run: pub(m3.multitrackMisaligned),
+  },
+  {
+    id: "S14",
+    title: "errors (close only), encoder none: legacy HEVC id 12, hvc1, av01 (limit_exceeded); HDR HEVC, HDR AV1, E-RTMP Metadata colorInfo PQ (protocol_error)",
+    closed: 6,
+    prepare: () => Object.values(m3.S14).forEach((f) => f()),
+    connList: false,
+    compare: { kinds: ["events", "logs"], eventTypes: ["closed"] },
+    run: async (ctx) => {
+      const list = [m3.S14.hevcLegacy, m3.S14.hvc1, m3.S14.av01, m3.S14.hdrHevc, m3.S14.hdrAv1, m3.S14.metadataHdr];
+      for (const [i, items] of list.entries()) {
+        await ctx.session({ items: items(), end: "server" });
+        await ctx.waitClosed(i + 1);
+      }
     },
   },
 ];
