@@ -1,6 +1,7 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { encode } from "../../src/rtmp/amf0.js";
+import { audioSourceMessages, buildAudioSource } from "../helpers/audio-source.js";
 import { exAudio, exVideo, modEx, si24 } from "../helpers/codec-vectors.js";
 import { type ReplayItem } from "../helpers/ingest-compat.js";
 import { readFlv } from "../helpers/media.js";
@@ -141,5 +142,24 @@ export const S14 = {
       const i = items.findIndex((x) => x.type === 9 && (x.body[0]! & 0x0f) === 4);
       const hdr: ReplayItem = { ...items[i]!, body: colorInfoMetadata("avc1", 16) };
       return [...items.slice(0, i), hdr, ...items.slice(i + 1)];
+    }),
+};
+
+// ---- transcoded scenarios (M3-T0b) ----
+
+/**
+ * S15-S18 sources. Keyframe every second (30 fps, GOP 30). S15: H.264 1280x720 + AAC, 10 s. S16: HEVC (enhanced `hvc1`) 640x360 +
+ * AAC, 8 s. S17: AV1 (SVT-AV1, enhanced `av01`) 640x360 + AAC, 8 s. S18: H.264 1280x720 (legacy tags) + Opus (enhanced audio
+ * `Opus`; FFmpeg 6.1 cannot write it into FLV, so the packets come from an mp4, test/helpers/audio-source.ts), 10 s.
+ */
+export const T = {
+  h264: (): ReplayItem[] => memo("t15-h264", () => flvItems(makeFlv("t15-h264", { size: "1280x720", fps: 30, rate: 48000, seconds: 10, gop: 30, channels: 2, bf: 0 }))),
+  hevc: (): ReplayItem[] => memo("t16-hevc", () => flvItems(makeFlv("t16-hevc", { size: "640x360", fps: 30, rate: 48000, seconds: 8, gop: 30, channels: 2, videoCodec: X265 }))),
+  av1: (): ReplayItem[] => memo("t17-av1", () => flvItems(makeFlv("t17-av1", { size: "640x360", fps: 30, rate: 48000, seconds: 8, gop: 30, channels: 2, videoCodec: SVT }))),
+  opus: (): ReplayItem[] =>
+    memo("t18-opus", () => {
+      const src = buildAudioSource("opus", { seconds: 10, size: "1280x720", fps: 30, gop: 30, channels: 2, rate: 48000 });
+      rmSync(dirname(src.path), { recursive: true, force: true }); // the packets are in memory
+      return audioSourceMessages(src).map((m) => ({ at: m.ts, type: m.type, ts: m.ts, body: m.body }));
     }),
 };

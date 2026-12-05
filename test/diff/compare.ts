@@ -30,6 +30,13 @@ function firstMediaDiff(a: Normalized["media"], b: Normalized["media"]): unknown
     if (x === undefined || y === undefined) return { key, A: x === undefined ? "<absent>" : `status ${x.status}, ${x.bytes.length} bytes`, B: y === undefined ? "<absent>" : `status ${y.status}, ${y.bytes.length} bytes` };
     if (x.status !== y.status) return { key, statusA: x.status, statusB: y.status };
     if (!x.bytes.equals(y.bytes)) {
+      if (x.text === true && y.text === true) {
+        const la = x.bytes.toString("utf8").split("\n");
+        const lb = y.bytes.toString("utf8").split("\n");
+        let i = 0;
+        while (i < la.length && i < lb.length && la[i] === lb[i]) i++;
+        return { key, structure: true, line: i + 1, linesA: la.length, linesB: lb.length, A: la[i] ?? "<absent>", B: lb[i] ?? "<absent>", contextA: la.slice(Math.max(0, i - 3), i), contextB: lb.slice(Math.max(0, i - 3), i) };
+      }
       let off = 0;
       const n = Math.min(x.bytes.length, y.bytes.length);
       while (off < n && x.bytes[off] === y.bytes[off]) off++;

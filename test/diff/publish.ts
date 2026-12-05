@@ -15,6 +15,8 @@ export interface Session {
   digest?: boolean;
   /** `unpublish`: FCUnpublish + deleteStream; `destroy`: socket destroy; `server`: wait for the engine to close. */
   end: EndMode;
+  /** Wall-clock wait (ms) after the last tag and before the end action, whatever the replay speed (a transcoder outputs what it has). */
+  tailMs?: number;
 }
 
 export interface SessionHooks {
@@ -48,6 +50,7 @@ export async function runSession(port: number, speed: Speed, s: Session, hooks: 
       if (s.end !== "server") throw e;
     }
   }
+  if (!client.closed && s.tailMs !== undefined) await new Promise((r) => setTimeout(r, s.tailMs));
   if (!client.closed) await hooks.beforeEnd?.();
   if (s.end === "unpublish" && !client.closed) {
     client.sendCommand(1, "FCUnpublish", 0, null, STREAM_KEY);

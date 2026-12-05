@@ -19,6 +19,15 @@ function configB(): Record<string, unknown> {
   return j as Record<string, unknown>;
 }
 
+/** DIFF_LADDER_B: JSON array replacing the hook ladder of engine B in the transcoded scenarios (negative controls). */
+function ladderB(): unknown[] | undefined {
+  const v = process.env.DIFF_LADDER_B;
+  if (v === undefined || v === "") return undefined;
+  const j: unknown = JSON.parse(v);
+  if (!Array.isArray(j)) throw new Error("DIFF_LADDER_B must be a JSON array");
+  return j;
+}
+
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 
 export const PARAMS = {
@@ -29,6 +38,8 @@ export const PARAMS = {
   speedB: speed("DIFF_SPEED_B"),
   /** Merged (deeply) over engine B's config only. */
   configB: configB(),
+  /** Replaces the hook ladder for engine B only (transcoded scenarios); undefined = the scenario's ladder. */
+  ladderB: ladderB(),
   out: resolve(process.env.DIFF_OUT || `.tmp/diff/${stamp}`),
   /** Comma-separated scenario ids to run (default: all). */
   only: (process.env.DIFF_SCENARIOS ?? "").split(",").map((s) => s.trim()).filter((s) => s !== ""),

@@ -6,6 +6,7 @@
  * Environment: DIFF_ENGINE_A / DIFF_ENGINE_B  engine executables (unset: `node dist/main.js`)
  *              DIFF_SPEED_A / DIFF_SPEED_B    replay speed per side: 1 (real time, default) or max
  *              DIFF_CONFIG_B                  JSON deep-merged over engine B's config only
+ *              DIFF_LADDER_B                  JSON array replacing the hook ladder (transcode) of engine B only, transcoded scenarios
  *              DIFF_OUT                       output directory (default .tmp/diff/<timestamp>/)
  *              DIFF_SCENARIOS                 comma-separated scenario ids (default: all)
  */
@@ -21,6 +22,7 @@ import * as m3 from "./inputs-m3.js";
 import { normalize, sha1, type Normalized, type Raw } from "./normalize.js";
 import { PARAMS, type Speed } from "./params.js";
 import { runSession, type Session } from "./publish.js";
+import { reconcile, type TranscodedOptions } from "./transcoded.js";
 
 interface SideCtx {
   speed: Speed;
@@ -50,12 +52,25 @@ interface Scenario {
   /** Capture GET /v1/connections after the first ready (default true). */
   connList?: boolean;
   compare?: CompareOptions;
+  /** Hook ladder of the stream key (the hook response's `transcode`); engine B's can be replaced by DIFF_LADDER_B. */
+  ladder?: Array<{ height: number; bitrate: number; maxFrameRate: number }>;
+  /** Transcoded scenario: the comparison rules T1-T5 (transcoded.ts) apply. */
+  transcoded?: TranscodedOptions;
 }
 
 const pub = (items: () => ReturnType<typeof inputs.S1>, o: Partial<Session> = {}): Scenario["run"] => (ctx) => ctx.session({ items: items(), end: "unpublish", ...o });
 
 /** Short segments for the multitrack scenarios (keyframes every second), as test/multitrack.test.ts. */
 const MT_HLS = { hls: { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 40 } };
+
+/** Transcoded scenarios (M3-T0b): CPU encoder, short segments (keyframes every second), nothing evicted. */
+const TC_CONFIG = { hls: { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 40 }, transcode: { encoder: "cpu", maxEncoders: 8 } };
+const LADDER_480_360 = [
+  { height: 480, bitrate: 1_200_000, maxFrameRate: 30 },
+  { height: 360, bitrate: 700_000, maxFrameRate: 30 },
+];
+/** Two seconds without input before the unpublish: FFmpeg outputs everything it has. */
+const tcRun = (items: () => ReturnType<typeof inputs.S1>): Scenario["run"] => (ctx) => ctx.session({ items: items(), end: "unpublish", tailMs: 2000 });
 
 const SCENARIOS: Scenario[] = [
   { id: "S1", title: "H.264 1280x720 30 fps GOP 60, AAC 48 kHz stereo, 20 s", closed: 1, prepare: () => void inputs.S1(), run: pub(inputs.S1) },
@@ -160,6 +175,44 @@ const SCENARIOS: Scenario[] = [
       }
     },
   },
+  {
+    id: "S15",
+    title: "transcoded: H.264 1280x720 30 fps + AAC, ladder 480 + 360, 10 s + 2 s idle (renditions 0 source, 1, 2)",
+    config: TC_CONFIG,
+    ladder: LADDER_480_360,
+    closed: 1,
+    transcoded: {},
+    prepare: () => void m3.T.h264(),
+    run: tcRun(m3.T.h264),
+  },
+  {
+    id: "S16",
+    title: "transcoded: HEVC (hvc1) 640x360 + AAC, no ladder -> compat rendition, 8 s + 2 s idle (renditions 0 source, 1 compat)",
+    config: TC_CONFIG,
+    closed: 1,
+    transcoded: {},
+    prepare: () => void m3.T.hevc(),
+    run: tcRun(m3.T.hevc),
+  },
+  {
+    id: "S17",
+    title: "transcoded: AV1 (av01, SVT-AV1) 640x360 + AAC, no ladder -> compat rendition, 8 s + 2 s idle (renditions 0 source, 1 compat)",
+    config: TC_CONFIG,
+    closed: 1,
+    transcoded: {},
+    prepare: () => void m3.T.av1(),
+    run: tcRun(m3.T.av1),
+  },
+  {
+    id: "S18",
+    title: "transcoded: H.264 1280x720 + Opus (enhanced audio), ladder 360 -> AAC shared by all renditions, 10 s + 2 s idle (renditions 0 source, 1)",
+    config: TC_CONFIG,
+    ladder: [{ height: 360, bitrate: 700_000, maxFrameRate: 30 }],
+    closed: 1,
+    transcoded: { audioTranscoded: true },
+    prepare: () => void m3.T.opus(),
+    run: tcRun(m3.T.opus),
+  },
 ];
 
 async function runSide(sc: Scenario, side: "A" | "B", hookPort: number, dir: string): Promise<Raw & { engine: EngineProc; eventBatches: Ev[][]; duplicateEvents: number; stop(): Promise<void> }> {
@@ -243,10 +296,16 @@ describe("differential: engine A vs engine B", () => {
         const dir = join(PARAMS.out, sc.id);
         mkdirSync(dir, { recursive: true });
         sc.prepare();
-        const hook = await startHookServer({ secret: HOOK_SECRET, keys: { [STREAM_KEY]: STREAM_ID }, port: 0, host: "127.0.0.1" });
+        // One hook server per side: only engine B's ladder can be replaced (DIFF_LADDER_B).
+        const hookKeys = (side: "A" | "B"): Record<string, never> => {
+          const ladder = side === "B" && PARAMS.ladderB !== undefined ? PARAMS.ladderB : sc.ladder;
+          return { [STREAM_KEY]: ladder === undefined ? STREAM_ID : { streamId: STREAM_ID, transcode: ladder } } as never;
+        };
+        const hookA = await startHookServer({ secret: HOOK_SECRET, keys: hookKeys("A"), port: 0, host: "127.0.0.1" });
+        const hookB = await startHookServer({ secret: HOOK_SECRET, keys: hookKeys("B"), port: 0, host: "127.0.0.1" });
         let sides: Array<Awaited<ReturnType<typeof runSide>>> = [];
         try {
-          const settled = await Promise.allSettled([runSide(sc, "A", hook.port, dir), runSide(sc, "B", hook.port, dir)]);
+          const settled = await Promise.allSettled([runSide(sc, "A", hookA.port, dir), runSide(sc, "B", hookB.port, dir)]);
           sides = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
           const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
           if (rejected.length > 0) throw new Error(`scenario ${sc.id} failed to run: ${rejected.map((r) => String(r.reason instanceof Error ? r.reason.message : r.reason)).join(" | ")}`);
@@ -260,23 +319,42 @@ describe("differential: engine A vs engine B", () => {
               throw e;
             }
           };
+          if (sc.transcoded !== undefined) {
+            // The engines' JSON log lines (transcoder start / failure / restart messages) for the analysis of a failure.
+            writeJson(join(dir, "engine-A-log.json"), a.engine.logs());
+            writeJson(join(dir, "engine-B-log.json"), b.engine.logs());
+          }
           const na = norm("A", a);
           const nb = norm("B", b);
-          const diffs = compare(na, nb, sc.compare);
+          let ca = na;
+          let cb = nb;
+          let rules: unknown;
+          if (sc.transcoded !== undefined) {
+            const r = reconcile(na, nb, sc.transcoded);
+            ca = r.a;
+            cb = r.b;
+            rules = r.report;
+            writeJson(join(dir, "transcoded-rules.json"), rules);
+          }
+          const diffs = compare(ca, cb, sc.compare);
           const kinds = sc.compare?.kinds ?? ALL_KINDS;
           const header = { scenario: sc.id, title: sc.title, engineA: PARAMS.binA ?? "node dist/main.js", engineB: PARAMS.binB ?? "node dist/main.js", speedA: PARAMS.speedA, speedB: PARAMS.speedB, configB: PARAMS.configB, comparedKinds: kinds };
           const failed = Object.keys(diffs).length > 0;
           dump(dir, "A", na, failed);
           dump(dir, "B", nb, failed);
+          if (sc.transcoded !== undefined) {
+            dump(join(dir, "compared"), "A", ca, true);
+            dump(join(dir, "compared"), "B", cb, true);
+          }
           if (failed) {
-            writeJson(join(dir, "report.json"), { ...header, result: "DIFFERENT", differences: diffs, countsA: na.counts, countsB: nb.counts, duplicateEventsIgnoredA: a.duplicateEvents, duplicateEventsIgnoredB: b.duplicateEvents });
+            writeJson(join(dir, "report.json"), { ...header, result: "DIFFERENT", differences: diffs, ...(rules === undefined ? {} : { transcodedRules: rules }), countsA: na.counts, countsB: nb.counts, duplicateEventsIgnoredA: a.duplicateEvents, duplicateEventsIgnoredB: b.duplicateEvents });
             throw new Error(`${sc.id}: outputs differ in ${Object.keys(diffs).join(", ")}; see ${join(dir, "report.json")}\n${JSON.stringify(diffs, null, 1).slice(0, 3000)}`);
           }
-          writeJson(join(dir, "summary.json"), { ...header, result: "IDENTICAL", countsA: na.counts, countsB: nb.counts, duplicateEventsIgnoredA: a.duplicateEvents, duplicateEventsIgnoredB: b.duplicateEvents });
+          writeJson(join(dir, "summary.json"), { ...header, result: "IDENTICAL", ...(rules === undefined ? {} : { transcodedRules: rules }), countsA: na.counts, countsB: nb.counts, duplicateEventsIgnoredA: a.duplicateEvents, duplicateEventsIgnoredB: b.duplicateEvents });
           console.log(`[diff] ${sc.id} identical (speed A=${PARAMS.speedA} B=${PARAMS.speedB}) A=${JSON.stringify(na.counts)} B=${JSON.stringify(nb.counts)}`);
         } finally {
           await Promise.all(sides.map((s) => s.stop()));
-          await hook.close();
+          await Promise.all([hookA.close(), hookB.close()]);
         }
       },
       600000,

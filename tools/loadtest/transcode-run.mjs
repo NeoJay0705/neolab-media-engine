@@ -690,7 +690,7 @@ export function summaryText(res) {
       const e = s.encoder_errors;
       L.push(`   encoder errors: failures +${e.failures_delta_step}, restarts +${e.restarts_delta_step}, failure log lines ${e.ffmpeg_failure_log_lines_step}, encoders_in_use ${s.encoders.in_use_end}`);
       const c = s.cpu;
-      L.push(`   CPU: engine ${c.engine_pct_of_one_core} %, ffmpeg ${c.ffmpeg_pct_of_one_core} % (of one core; total ${c.total_pct_of_one_core} %, cpuset ${c.engine_cpuset_util_pct} % of ${c.engine_cpuset_threads} threads), engine ELU ${c.engine_elu}, tools ${c.tool_cpuset_util_pct} %`);
+      L.push(`   CPU: engine ${c.engine_pct_of_one_core} %, ffmpeg ${c.ffmpeg_pct_of_one_core} % (of one core; total ${c.total_pct_of_one_core} %, cpuset ${c.engine_cpuset_util_pct} % of ${c.engine_cpuset_threads} threads), engine metric CPU ${c.engine_metric_cpu_cores} cores, tools ${c.tool_cpuset_util_pct} %`);
       if (s.gpu?.gpu_util_pct) L.push(`   GPU: util ${s.gpu.gpu_util_pct.mean}/${s.gpu.gpu_util_pct.max} %, enc ${s.gpu.enc_util_pct.mean}/${s.gpu.enc_util_pct.max} %, dec ${s.gpu.dec_util_pct.mean}/${s.gpu.dec_util_pct.max} %, mem ${s.gpu.fb_used_mb.max} MB (mean/max); NVENC sessions ${s.gpu.nvenc_at_window_end?.sessions}`);
     }
   }

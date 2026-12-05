@@ -33,7 +33,8 @@ export interface Raw {
 
 export interface Normalized {
   metadata: Record<string, unknown[]>;
-  media: Record<string, { status: number; bytes: Buffer }>;
+  /** `text`: `bytes` is a text description of the object (transcoded scenarios, transcoded.ts), not the object. */
+  media: Record<string, { status: number; bytes: Buffer; text?: boolean }>;
   playlists: Record<string, { status: number; text: string }>;
   events: Record<string, unknown[]>;
   connections: unknown;
