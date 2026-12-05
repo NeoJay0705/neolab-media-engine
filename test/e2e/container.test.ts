@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { startHookServer } from "../../examples/hook-server/server.mjs";
 import { startPlayerServer } from "../../examples/player/serve.mjs";
+import { usingEngineBin } from "../helpers/engine-cmd.js";
 import { HOOK_SECRET, killChildren } from "../helpers/harness.js";
 import { playLevel, report, startHls } from "../helpers/hls-page.js";
 import { hasNvenc } from "../helpers/nvenc.js";
@@ -173,7 +174,7 @@ async function ladderCase(label: string, encoder: "cpu" | "gpu", dockerArgs: str
 }
 
 describe.skipIf(IMAGE === undefined)("container image (requires ENGINE_IMAGE)", () => {
-  it("the image runs as a non-root user, /app holds only dist and package.json, FFmpeg is 6.1 or newer", () => {
+  it(`the image runs as a non-root user, /app holds only ${usingEngineBin() ? "the engine binary" : "dist and package.json"}, FFmpeg is 6.1 or newer`, () => {
     const sh = (cmd: string): string => {
       const r = docker("run", "--rm", "--entrypoint", "sh", IMAGE!, "-c", cmd);
       expect(r.status, r.out).toBe(0);
@@ -184,7 +185,7 @@ describe.skipIf(IMAGE === undefined)("container image (requires ENGINE_IMAGE)", 
     const first = sh("ffmpeg -version").split("\n")[0]!;
     console.log(`image: id -u = ${uid}; /app = ${JSON.stringify(app)}; ${first}`);
     expect(Number(uid)).not.toBe(0);
-    expect(app).toEqual(["dist", "package.json"]);
+    expect(app).toEqual(usingEngineBin() ? ["neolab-media-engine"] : ["dist", "package.json"]);
     const m = /^ffmpeg version n?(\d+)\.(\d+)/.exec(first);
     expect(m, first).not.toBeNull();
     const [major, minor] = [Number(m![1]), Number(m![2])];
