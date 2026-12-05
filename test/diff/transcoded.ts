@@ -1,4 +1,4 @@
-import { describeFragments, describeInit } from "./fmp4-structure.js";
+import { audioTrackIds, describeFragmentsSplit, describeInit } from "./fmp4-structure.js";
 import type { Normalized } from "./normalize.js";
 
 /**
@@ -11,6 +11,13 @@ import type { Normalized } from "./normalize.js";
  *     duration, key flag per sample; init boxes equal except the codec configuration record: `avcC` of a transcoded video
  *     rendition, `esds` of FFmpeg's AAC). Equal segment / part boundaries follow from the equal sets of parts / segments, the
  *     playlists and the metadata.
+ * T2a Audio of a structure-compared rendition (T2, and the source rendition under T5) is compared as ONE sequence over the
+ *     rendition (sample count, DTS, duration, key flag, cts; the traf / trun header flags as a set), once from its parts in order
+ *     and once from its segments in order, as two synthetic objects `<cid>/r<n>/audio-sequence/{parts,segments}`. The audio traf is
+ *     left out of every part / segment text (no base time, count or sample line per object): which part or segment gets an audio
+ *     frame next to a cut follows the arrival order of source audio and FFmpeg output (about 1 ms apart), and the Node engine
+ *     itself places it differently between runs. Video samples and everything else stay compared per object. The audio tracks
+ *     are the `soun` tracks of the init segments of the rendition. T1 objects are untouched.
  * T3  Values derived from transcoded bytes: a part's `bytes`, a segment's `bitrate`, a rendition's master-playlist `BANDWIDTH`
  *     are compared only where the objects they derive from are byte-equal on both sides (BANDWIDTH: every part and segment of
  *     the rendition), else replaced by a placeholder.
@@ -31,7 +38,30 @@ export interface RenditionReport {
   rule: string;
   objects: Record<string, { a: number; b: number; byteEqual: number }>;
   normalized: { bytes: number; bitrate: number; bandwidth: number };
+  /** T2a (structure-compared renditions only): audio sample count of the rendition sequence and the samples that sit in another object on the other side. */
+  audioSequence?: Record<"parts" | "segments", { samplesA: number; samplesB: number; movedFromAToB: number; movedFromBToA: number; objectsWithDifferentAudio: number }>;
 }
+
+type AudioSamples = Map<string, string[]>;
+
+const num = (s: string): number[] => s.split(".").map(Number);
+const byId = (x: string, y: string): number => {
+  const p = num(x);
+  const q = num(y);
+  return p[0]! - q[0]! || (p[1] ?? 0) - (q[1] ?? 0);
+};
+
+/** Samples (DTS) of `x` that are not in the same object in `y`, summed over the objects both sides have. */
+const moved = (x: AudioSamples, y: AudioSamples): number => {
+  let n = 0;
+  for (const [id, xs] of x) {
+    const ys = y.get(id);
+    if (ys === undefined) continue;
+    const have = new Set(ys);
+    n += xs.filter((l) => !have.has(l)).length;
+  }
+  return n;
+};
 
 const parse = (k: string): { cid: string; rendition: string; kind: string; id: string } => {
   const m = /^(.+?)\/r(\d+)\/(init|part|segment)\/(.+)$/.exec(k);
@@ -87,11 +117,26 @@ export function reconcile(a: Normalized, b: Normalized, o: TranscodedOptions): {
   }
   const allEqual = (cid: string, rendition: string): boolean => (rendOf.get(`${cid}/r${rendition}`) ?? []).every((k) => equal.has(k));
 
-  // T2: media of the transcoded renditions as structure text.
-  const media = (n: Normalized): Normalized["media"] => {
-    const out: Normalized["media"] = {};
+  // T2 / T2a: media of the transcoded renditions as structure text; their audio as one sequence per rendition.
+  const audioTracks = (n: Normalized, cid: string, rendition: string): Set<number> => {
+    const ids = new Set<number>();
+    let inits = 0;
     for (const [key, v] of Object.entries(n.media)) {
-      const { rendition, kind } = parse(key);
+      const k = parse(key);
+      if (k.kind !== "init" || k.cid !== cid || k.rendition !== rendition || v.status !== 200) continue;
+      inits++;
+      for (const id of audioTrackIds(v.bytes)) ids.add(id);
+    }
+    if (inits === 0 || ids.size === 0) throw new Error(`transcoded: no audio track found in the init segment of ${cid}/r${rendition}`);
+    return ids;
+  };
+  // Per side: media text and, per rendition and kind, the audio samples per object (`header | sample line`).
+  const media = (n: Normalized): { media: Normalized["media"]; audio: Map<string, AudioSamples> } => {
+    const out: Normalized["media"] = {};
+    const audio = new Map<string, AudioSamples>();
+    const tracks = new Map<string, Set<number>>();
+    for (const [key, v] of Object.entries(n.media)) {
+      const { cid, rendition, kind, id } = parse(key);
       if (sources(rendition)) {
         out[key] = v;
         continue;
@@ -99,10 +144,26 @@ export function reconcile(a: Normalized, b: Normalized, o: TranscodedOptions): {
       let text: string;
       if (v.status !== 200 || v.bytes.length === 0) text = `status ${v.status}, ${v.bytes.length} bytes`;
       else if (kind === "init") text = describeInit(v.bytes, new Set([...(rendition === "0" ? [] : ["avcC"]), ...(o.audioTranscoded === true ? ["esds"] : [])]));
-      else text = describeFragments(v.bytes);
+      else {
+        const rk = `${cid}/r${rendition}`;
+        if (!tracks.has(rk)) tracks.set(rk, audioTracks(n, cid, rendition));
+        const d = describeFragmentsSplit(v.bytes, tracks.get(rk)!);
+        text = d.text;
+        const per = audio.get(`${rk}/${kind}`) ?? new Map<string, string[]>();
+        audio.set(`${rk}/${kind}`, per);
+        per.set(id, d.audio.flatMap((t) => t.samples.map((l) => `${t.header} ${l}`)));
+      }
       out[key] = { status: v.status, bytes: Buffer.from(text, "utf8"), text: true };
     }
-    return out;
+    // The sequence of a rendition: objects in order, one text for the sample lines and the set of headers.
+    for (const [rk, per] of audio) {
+      const lines: string[] = [];
+      for (const id of [...per.keys()].sort(byId)) lines.push(...per.get(id)!);
+      const headers = [...new Set(lines.map((l) => l.slice(0, l.indexOf(" dts="))))].sort();
+      const text = `audio sequence ${rk}\nsamples=${lines.length}\n${headers.join("\n")}\n${lines.map((l) => l.slice(l.indexOf(" dts=") + 1)).join("\n")}`;
+      out[`${rk.slice(0, rk.lastIndexOf("/"))}/audio-sequence/${rk.slice(rk.lastIndexOf("/") + 1)}s`] = { status: 200, bytes: Buffer.from(text, "utf8"), text: true };
+    }
+    return { media: out, audio };
   };
 
   // T3 / T4: metadata per rendition, `ver` dropped, derived values only where the bytes are equal.
@@ -171,7 +232,19 @@ export function reconcile(a: Normalized, b: Normalized, o: TranscodedOptions): {
   };
 
   // Side A first, then B (the placeholders are shared, so `normalized` counts both sides).
-  const ta = { ...a, media: media(a), metadata: metadata(a), playlists: playlists(a) };
-  const tb = { ...b, media: media(b), metadata: metadata(b), playlists: playlists(b) };
+  const ma = media(a);
+  const mb = media(b);
+  const ta = { ...a, media: ma.media, metadata: metadata(a), playlists: playlists(a) };
+  const tb = { ...b, media: mb.media, metadata: metadata(b), playlists: playlists(b) };
+  for (const rk of new Set([...ma.audio.keys(), ...mb.audio.keys()])) {
+    const [cr, kind] = [rk.slice(0, rk.lastIndexOf("/")), rk.slice(rk.lastIndexOf("/") + 1)];
+    const m = /^(.+)\/r(\d+)$/.exec(cr)!;
+    const x = ma.audio.get(rk) ?? new Map<string, string[]>();
+    const y = mb.audio.get(rk) ?? new Map<string, string[]>();
+    const count = (q: AudioSamples): number => [...q.values()].reduce((t, l) => t + l.length, 0);
+    let different = 0;
+    for (const [id, xs] of x) if (y.has(id) && xs.join("\n") !== y.get(id)!.join("\n")) different++;
+    ((rep(m[1]!, m[2]!).audioSequence ??= {} as NonNullable<RenditionReport["audioSequence"]>) as Record<string, unknown>)[`${kind}s`] = { samplesA: count(x), samplesB: count(y), movedFromAToB: moved(x, y), movedFromBToA: moved(y, x), objectsWithDifferentAudio: different };
+  }
   return { a: ta, b: tb, report };
 }

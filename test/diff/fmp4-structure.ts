@@ -7,7 +7,17 @@
  * Part / segment: per moof its mfhd sequence number and per traf the track id, tfhd / trun flags, tfdt base time and one line per
  * sample (DTS, duration, key flag; composition offset when the trun has one). Sample sizes, the trun data offset and the mdat
  * are not described (they depend on the encoder output); only the mdat size is checked against the sum of the sample sizes.
+ *
+ * Rule T2a (transcoded.ts): `describeFragmentsSplit` leaves the traf of the audio tracks out of the text of the object and returns
+ * them separately (header + one line per sample), so the caller can compare the audio as one sequence over a rendition.
  */
+
+export interface AudioTraf {
+  /** `traf track=<id> tfhd=<flags> trun=<flags>`. */
+  header: string;
+  /** One line per sample: DTS, duration, key flag, composition offset when the trun has one. */
+  samples: string[];
+}
 
 interface Box {
   type: string;
@@ -55,8 +65,30 @@ export function describeInit(b: Buffer, configTypes: ReadonlySet<string>): strin
   return lines.join("\n");
 }
 
+/** Track ids of the audio tracks (handler `soun`) of an init segment. */
+export function audioTrackIds(init: Buffer): number[] {
+  const ids: number[] = [];
+  const moov = boxes(init, 0, init.length).find((x) => x.type === "moov");
+  if (moov === undefined) throw new Error("fmp4: init segment without moov");
+  for (const trak of boxes(init, moov.p, moov.end).filter((x) => x.type === "trak")) {
+    const k = boxes(init, trak.p, trak.end);
+    const tkhd = k.find((x) => x.type === "tkhd");
+    const mdia = k.find((x) => x.type === "mdia");
+    const hdlr = mdia === undefined ? undefined : boxes(init, mdia.p, mdia.end).find((x) => x.type === "hdlr");
+    if (tkhd === undefined || hdlr === undefined) throw new Error("fmp4: trak without tkhd / hdlr");
+    if (init.toString("latin1", hdlr.p + 8, hdlr.p + 12) === "soun") ids.push(init.readUInt32BE(tkhd.p + (init[tkhd.p] === 1 ? 20 : 12)));
+  }
+  return ids;
+}
+
 export function describeFragments(b: Buffer): string {
+  return describeFragmentsSplit(b, new Set()).text;
+}
+
+/** As describeFragments; the traf of `audioTracks` are not in `text` but in `audio` (T2a). */
+export function describeFragmentsSplit(b: Buffer, audioTracks: ReadonlySet<number>): { text: string; audio: AudioTraf[] } {
   const lines: string[] = [];
+  const audio: AudioTraf[] = [];
   let expectMdat = -1;
   for (const top of boxes(b, 0, b.length)) {
     if (top.type === "moof") {
@@ -74,7 +106,12 @@ export function describeFragments(b: Buffer): string {
           if ((flags & 0x100) === 0 || (flags & 0x400) === 0 || (flags & 0x200) === 0 || (flags & 0x4) !== 0) throw new Error(`fmp4: unsupported trun flags 0x${flags.toString(16)}`);
           const count = b.readUInt32BE(trun.p + 4);
           let dts = Number(b.readBigUInt64BE(tfdt.p + 4));
-          lines.push(`  traf track=${b.readUInt32BE(tfhd.p + 4)} tfhd=0x${b.readUIntBE(tfhd.p + 1, 3).toString(16)} trun=0x${flags.toString(16)} base=${dts} samples=${count}`);
+          const track = b.readUInt32BE(tfhd.p + 4);
+          const head = `traf track=${track} tfhd=0x${b.readUIntBE(tfhd.p + 1, 3).toString(16)} trun=0x${flags.toString(16)}`;
+          const isAudio = audioTracks.has(track);
+          const out: string[] = isAudio ? [] : lines;
+          if (isAudio) audio.push({ header: head, samples: out });
+          else lines.push(`  ${head} base=${dts} samples=${count}`);
           let at = trun.p + 12;
           for (let i = 0; i < count; i++) {
             const duration = b.readUInt32BE(at);
@@ -86,7 +123,7 @@ export function describeFragments(b: Buffer): string {
               cts = ` cts=${b.readInt32BE(at)}`;
               at += 4;
             }
-            lines.push(`    dts=${dts} dur=${duration} key=${(sf & 0x10000) === 0 ? 1 : 0}${cts}`);
+            out.push(isAudio ? `dts=${dts} dur=${duration} key=${(sf & 0x10000) === 0 ? 1 : 0}${cts}` : `    dts=${dts} dur=${duration} key=${(sf & 0x10000) === 0 ? 1 : 0}${cts}`);
             dts += duration;
           }
           if (at !== trun.end) throw new Error("fmp4: trun length does not match its sample count");
@@ -99,5 +136,5 @@ export function describeFragments(b: Buffer): string {
     } else lines.push(`${top.type} ${b.subarray(top.p, top.end).toString("hex")}`);
   }
   if (expectMdat >= 0) throw new Error("fmp4: moof without mdat");
-  return lines.join("\n");
+  return { text: lines.join("\n"), audio };
 }
