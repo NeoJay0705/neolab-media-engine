@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Collector, Msg } from "./collect.js";
 import type { Ev } from "./engine.js";
+import { normalizeRecording, type RecordingNormalized, type RecordingRaw } from "./recording.js";
 
 /**
  * Normalization of the collected outputs before the comparison (design §6.3).
@@ -15,6 +16,8 @@ import type { Ev } from "./engine.js";
  * Batching      metadata: messages flattened per connection, heartbeat dropped (hello / snapshot_end kept under "_global");
  *               events: batches flattened (seq asserted to be 1,2,3 … in arrival order, then dropped), per connection ("_node" for node_up),
  *               stalled / recovered dropped.
+ * Recording     (recording scenarios only, recording.ts) the recording messages leave the metadata sequence; objects, index union and messages
+ *               are compared separately.
  * Media         bytes and HTTP status unchanged. JSON values are compared parsed (key order irrelevant).
  */
 
@@ -29,6 +32,8 @@ export interface Raw {
   closeLogs: Array<Record<string, unknown>>;
   /** Wall-clock window of the scenario run (ms), for the time sanity checks. */
   window: { from: number; to: number };
+  /** Recording scenarios: the objects read back from this side's store directory. */
+  recording?: RecordingRaw;
 }
 
 export interface Normalized {
@@ -40,6 +45,8 @@ export interface Normalized {
   connections: unknown;
   logs: Record<string, unknown[]>;
   counts: Record<string, number>;
+  /** Recording scenarios only. */
+  recording?: RecordingNormalized;
 }
 
 function fail(msg: string): never {
@@ -103,6 +110,8 @@ export function normalize(raw: Raw): Normalized {
   let messages = 0;
   for (const m of c.messages) {
     if (m.type === "heartbeat") continue;
+    // Their position in the sequence depends on upload timing: compared as a set (recording.ts).
+    if (raw.recording !== undefined && (m.type === "recording_init" || m.type === "recording_segment")) continue;
     const norm = walk(m, (k, val) => {
       if (k === "programDateTime") {
         timeOk(val, "programDateTime");
@@ -199,7 +208,14 @@ export function normalize(raw: Raw): Normalized {
     push(logs, l.connectionId === undefined ? "_noid" : ph(l.connectionId as string), norm);
   }
 
-  return { metadata, media, playlists, events, connections, logs, counts };
+  let recording: RecordingNormalized | undefined;
+  if (raw.recording !== undefined) {
+    recording = normalizeRecording({ raw: raw.recording, messages: c.messages, ph, scrub, bootPh, timeOk });
+    for (const [k, v] of Object.entries(recording.counts)) counts[`rec_${k}`] = v;
+    noUuid([recording.top, recording.inits, recording.segments, recording.messages, Object.keys(recording.media)], "recording");
+  }
+
+  return { metadata, media, playlists, events, connections, logs, counts, ...(recording === undefined ? {} : { recording }) };
 }
 
 /** Removes a `:port` suffix: `1.2.3.4:5` and `[::1]:5`. A bare IPv6 address is left alone. */

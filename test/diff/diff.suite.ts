@@ -9,18 +9,22 @@
  *              DIFF_LADDER_B                  JSON array replacing the hook ladder (transcode) of engine B only, transcoded scenarios
  *              DIFF_OUT                       output directory (default .tmp/diff/<timestamp>/)
  *              DIFF_SCENARIOS                 comma-separated scenario ids (default: all)
+ *
+ * Recording scenarios (S19, S20): each side records to its own temporary `dir` store (recording.ts); DIFF_CONFIG_B applies to the storage too.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
 import { startHookServer } from "../../examples/hook-server/server.mjs";
 import { armConnectionList, Collector, until } from "./collect.js";
 import { ALL_KINDS, compare, type CompareOptions } from "./compare.js";
-import { buildConfig, CONTROL_SECRET, HOOK_SECRET, startEngineProc, startReceiver, STREAM_ID, STREAM_KEY, writeJson, type Ev, type EngineProc } from "./engine.js";
+import { buildConfig, CONTROL_SECRET, deepMerge, HOOK_SECRET, startEngineProc, startReceiver, STREAM_ID, STREAM_KEY, writeJson, type Ev, type EngineProc } from "./engine.js";
 import * as inputs from "./inputs.js";
 import * as m3 from "./inputs-m3.js";
 import { normalize, sha1, type Normalized, type Raw } from "./normalize.js";
 import { PARAMS, type Speed } from "./params.js";
+import { readFiles, waitRecordingComplete } from "./recording.js";
 import { runSession, type Session } from "./publish.js";
 import { reconcile, type TranscodedOptions } from "./transcoded.js";
 
@@ -56,7 +60,14 @@ interface Scenario {
   ladder?: Array<{ height: number; bitrate: number; maxFrameRate: number }>;
   /** Transcoded scenario: the comparison rules T1-T5 (transcoded.ts) apply. */
   transcoded?: TranscodedOptions;
+  /** Recording scenario (M4-T0): `record: true` in the hook answer, a fresh `dir` store per side; the recording comparison is added. */
+  recording?: boolean;
 }
+
+/** Recording scenarios: short index interval (several delta index objects), object keys below `rec/` of the side's own directory. */
+const REC_PREFIX = "rec/";
+const REC_INDEX_INTERVAL_MS = 1000;
+const REC_WAIT_MS = 30000;
 
 const pub = (items: () => ReturnType<typeof inputs.S1>, o: Partial<Session> = {}): Scenario["run"] => (ctx) => ctx.session({ items: items(), end: "unpublish", ...o });
 
@@ -71,6 +82,12 @@ const LADDER_480_360 = [
 ];
 /** Two seconds without input before the unpublish: FFmpeg outputs everything it has. */
 const tcRun = (items: () => ReturnType<typeof inputs.S1>): Scenario["run"] => (ctx) => ctx.session({ items: items(), end: "unpublish", tailMs: 2000 });
+
+const runS12: Scenario["run"] = async (ctx) => {
+  await ctx.session({ items: m3.multitrackAligned("one"), end: "unpublish" });
+  await ctx.waitClosed(1);
+  await ctx.session({ items: m3.multitrackAligned("many"), end: "unpublish" });
+};
 
 const SCENARIOS: Scenario[] = [
   { id: "S1", title: "H.264 1280x720 30 fps GOP 60, AAC 48 kHz stereo, 20 s", closed: 1, prepare: () => void inputs.S1(), run: pub(inputs.S1) },
@@ -146,11 +163,7 @@ const SCENARIOS: Scenario[] = [
     config: MT_HLS,
     closed: 2,
     prepare: () => [m3.multitrackAligned("one"), m3.multitrackAligned("many")],
-    run: async (ctx) => {
-      await ctx.session({ items: m3.multitrackAligned("one"), end: "unpublish" });
-      await ctx.waitClosed(1);
-      await ctx.session({ items: m3.multitrackAligned("many"), end: "unpublish" });
-    },
+    run: runS12,
   },
   {
     id: "S13",
@@ -213,14 +226,33 @@ const SCENARIOS: Scenario[] = [
     prepare: () => void m3.T.opus(),
     run: tcRun(m3.T.opus),
   },
+  {
+    id: "S19",
+    title: "recording: the S6 input (resolution change 1280x720 -> 854x480, init-0 and init-1, discontinuity) recorded to a dir store",
+    closed: 1,
+    recording: true,
+    compare: { kinds: [...ALL_KINDS, "recording"] },
+    prepare: () => void inputs.S6(),
+    run: pub(inputs.S6),
+  },
+  {
+    id: "S20",
+    title: "recording: the S12 input (multitrack, two aligned H.264 tracks, renditions 0 and 1) recorded to a dir store",
+    config: MT_HLS,
+    closed: 2,
+    recording: true,
+    compare: { kinds: [...ALL_KINDS, "recording"] },
+    prepare: () => [m3.multitrackAligned("one"), m3.multitrackAligned("many")],
+    run: runS12,
+  },
 ];
 
-async function runSide(sc: Scenario, side: "A" | "B", hookPort: number, dir: string): Promise<Raw & { engine: EngineProc; eventBatches: Ev[][]; duplicateEvents: number; stop(): Promise<void> }> {
+async function runSide(sc: Scenario, side: "A" | "B", hookPort: number, dir: string, recDir: string | undefined): Promise<Raw & { engine: EngineProc; eventBatches: Ev[][]; duplicateEvents: number; stop(): Promise<void> }> {
   const bin = side === "A" ? PARAMS.binA : PARAMS.binB;
   const speed = side === "A" ? PARAMS.speedA : PARAMS.speedB;
   const receiver = await startReceiver();
   const cfgPath = join(dir, `config-${side}.json`);
-  writeJson(cfgPath, buildConfig({ hookUrl: `http://127.0.0.1:${hookPort}/`, eventsUrl: receiver.url, ...(sc.config === undefined ? {} : { config: sc.config }), ...(side === "B" ? { extra: PARAMS.configB } : {}) }));
+  writeJson(cfgPath, buildConfig({ hookUrl: `http://127.0.0.1:${hookPort}/`, eventsUrl: receiver.url, ...(sc.config === undefined && recDir === undefined ? {} : { config: deepMerge(sc.config ?? {}, recDir === undefined ? {} : { recording: { storage: { type: "dir", path: recDir, prefix: REC_PREFIX }, indexIntervalMs: REC_INDEX_INTERVAL_MS } }) }), ...(side === "B" ? { extra: PARAMS.configB } : {}) }));
   let engine: EngineProc | undefined;
   let collector: Collector | undefined;
   let list: ReturnType<typeof armConnectionList> | undefined;
@@ -256,8 +288,20 @@ async function runSide(sc: Scenario, side: "A" | "B", hookPort: number, dir: str
     const cids = [...new Set([...receiver.events().flatMap((e) => (typeof e.connectionId === "string" ? [e.connectionId] : [])), ...col.metaCids])];
     await col.fetchPlaylists(cids);
     if (col.fetchErrors.length > 0) throw new Error(`fetch errors on ${side}: ${col.fetchErrors.slice(0, 3).join("; ")}`);
+    // Recording scenarios: the engine is stopped only after every recorded connection is complete (index, then messages).
+    let recording: Raw["recording"];
+    if (recDir !== undefined) {
+      try {
+        await waitRecordingComplete(col, recDir, cids, REC_WAIT_MS, side);
+      } catch (e) {
+        // Keep the material of an incomplete recording for the analysis.
+        writeJson(join(dir, `recording-wait-${side}.json`), { error: String(e), files: readFiles(recDir).size, messages: col.messages.filter((m) => m.type !== "heartbeat"), logs: engine.logs(), stderr: engine.stderr() });
+        throw e;
+      }
+      recording = { files: readFiles(recDir) };
+    }
     const closeLogs = engine.logs().filter((l) => l.msg === "connection closed");
-    return { collector: col, events: receiver.events(), closeLogs, window: { from, to: Date.now() }, engine, eventBatches: receiver.batches, duplicateEvents: receiver.duplicates(), stop };
+    return { collector: col, events: receiver.events(), closeLogs, window: { from, to: Date.now() }, ...(recording === undefined ? {} : { recording }), engine, eventBatches: receiver.batches, duplicateEvents: receiver.duplicates(), stop };
   } catch (e) {
     await stop();
     throw e;
@@ -273,6 +317,11 @@ function dump(dir: string, side: "A" | "B", n: Normalized, withMedia: boolean): 
   writeJson(join(d, "close-logs.json"), n.logs);
   writeJson(join(d, "playlists.json"), n.playlists);
   writeJson(join(d, "media-index.json"), Object.fromEntries(Object.entries(n.media).map(([k, v]) => [k, { status: v.status, bytes: v.bytes.length, sha1: sha1(v.bytes) }])));
+  if (n.recording !== undefined) {
+    const r = n.recording;
+    writeJson(join(d, "recording.json"), { counts: r.counts, top: r.top, inits: r.inits, segments: r.segments, messages: r.messages, media: Object.fromEntries(Object.entries(r.media).map(([k, v]) => [k, { bytes: v.length, sha1: sha1(v) }])) });
+    if (withMedia) for (const [k, v] of Object.entries(r.media)) writeBytes(join(d, "recording-media", k), v);
+  }
   if (withMedia) {
     for (const [k, v] of Object.entries(n.media)) {
       const p = join(d, "media", k.replace(/\//g, "_"));
@@ -280,6 +329,11 @@ function dump(dir: string, side: "A" | "B", n: Normalized, withMedia: boolean): 
       writeFileSync(p, v.bytes);
     }
   }
+}
+
+function writeBytes(path: string, b: Buffer): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, b);
 }
 
 const skip = (sc: Scenario): string | undefined => {
@@ -299,13 +353,16 @@ describe("differential: engine A vs engine B", () => {
         // One hook server per side: only engine B's ladder can be replaced (DIFF_LADDER_B).
         const hookKeys = (side: "A" | "B"): Record<string, never> => {
           const ladder = side === "B" && PARAMS.ladderB !== undefined ? PARAMS.ladderB : sc.ladder;
-          return { [STREAM_KEY]: ladder === undefined ? STREAM_ID : { streamId: STREAM_ID, transcode: ladder } } as never;
+          const plain = ladder === undefined && sc.recording !== true;
+          return { [STREAM_KEY]: plain ? STREAM_ID : { streamId: STREAM_ID, ...(ladder === undefined ? {} : { transcode: ladder }), ...(sc.recording === true ? { record: true } : {}) } } as never;
         };
         const hookA = await startHookServer({ secret: HOOK_SECRET, keys: hookKeys("A"), port: 0, host: "127.0.0.1" });
         const hookB = await startHookServer({ secret: HOOK_SECRET, keys: hookKeys("B"), port: 0, host: "127.0.0.1" });
+        // Recording scenarios: one fresh store directory per side, deleted at the end (also on failure).
+        const recDirs = sc.recording === true ? { A: mkdtempSync(join(tmpdir(), "diff-rec-A-")), B: mkdtempSync(join(tmpdir(), "diff-rec-B-")) } : undefined;
         let sides: Array<Awaited<ReturnType<typeof runSide>>> = [];
         try {
-          const settled = await Promise.allSettled([runSide(sc, "A", hookA.port, dir), runSide(sc, "B", hookB.port, dir)]);
+          const settled = await Promise.allSettled([runSide(sc, "A", hookA.port, dir, recDirs?.A), runSide(sc, "B", hookB.port, dir, recDirs?.B)]);
           sides = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
           const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
           if (rejected.length > 0) throw new Error(`scenario ${sc.id} failed to run: ${rejected.map((r) => String(r.reason instanceof Error ? r.reason.message : r.reason)).join(" | ")}`);
@@ -355,6 +412,7 @@ describe("differential: engine A vs engine B", () => {
         } finally {
           await Promise.all(sides.map((s) => s.stop()));
           await Promise.all([hookA.close(), hookB.close()]);
+          if (recDirs !== undefined) for (const d of Object.values(recDirs)) rmSync(d, { recursive: true, force: true });
         }
       },
       600000,

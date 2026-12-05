@@ -3,7 +3,7 @@ import type { Normalized } from "./normalize.js";
 
 /** Comparison of two normalized outputs: the first differing item per output kind. */
 
-export type Kind = "metadata" | "media" | "playlists" | "events" | "connections" | "logs";
+export type Kind = "metadata" | "media" | "playlists" | "events" | "connections" | "logs" | "recording";
 export const ALL_KINDS: Kind[] = ["metadata", "media", "playlists", "events", "connections", "logs"];
 
 const byName = (a: string, b: string): number => a.localeCompare(b, "en", { numeric: true });
@@ -63,6 +63,39 @@ function firstPlaylistDiff(a: Normalized["playlists"], b: Normalized["playlists"
   return undefined;
 }
 
+/** Records keyed by name: the first key (sorted) absent on a side or with different content. */
+function firstRecordDiff(a: Record<string, unknown>, b: Record<string, unknown>): unknown {
+  for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort(byName)) {
+    if (!(key in a) || !(key in b) || !isDeepStrictEqual(a[key], b[key])) return { key, A: key in a ? a[key] : "<absent>", B: key in b ? b[key] : "<absent>" };
+  }
+  return undefined;
+}
+
+/** Recording (M4-T0): object keys, object bytes, index union entries, index top-level fields, recording messages as a set. */
+function firstRecordingDiff(a: Normalized["recording"], b: Normalized["recording"]): unknown {
+  if (a === undefined || b === undefined) return a === b ? undefined : { item: "recording", A: a === undefined ? "<absent>" : "present", B: b === undefined ? "<absent>" : "present" };
+  const keysA = Object.keys(a.media).sort(byName);
+  const keysB = Object.keys(b.media).sort(byName);
+  if (!isDeepStrictEqual(keysA, keysB)) {
+    return { item: "mediaObjectKeys", onlyInA: keysA.filter((k) => !(k in b.media)), onlyInB: keysB.filter((k) => !(k in a.media)) };
+  }
+  const bytes = firstMediaDiff(
+    Object.fromEntries(Object.entries(a.media).map(([k, v]) => [k, { status: 200, bytes: v }])),
+    Object.fromEntries(Object.entries(b.media).map(([k, v]) => [k, { status: 200, bytes: v }])),
+  );
+  if (bytes !== undefined) return { item: "mediaObjectBytes", ...(bytes as object) };
+  for (const [item, x, y] of [
+    ["indexTop", a.top, b.top],
+    ["indexInits", a.inits, b.inits],
+    ["indexSegments", a.segments, b.segments],
+    ["recordingMessages", a.messages, b.messages],
+  ] as const) {
+    const d = firstRecordDiff(x, y);
+    if (d !== undefined) return { item, ...(d as object) };
+  }
+  return undefined;
+}
+
 export interface CompareOptions {
   kinds?: Kind[];
   /** Events: only these types are compared (default all). */
@@ -84,6 +117,7 @@ export function compare(a: Normalized, b: Normalized, o: CompareOptions = {}): P
       case "events": d = o.eventTypes ? firstSeqDiff(onlyTypes(a.events, o.eventTypes), onlyTypes(b.events, o.eventTypes)) : firstSeqDiff(a.events, b.events); break;
       case "connections": d = isDeepStrictEqual(a.connections, b.connections) ? undefined : { A: a.connections, B: b.connections }; break;
       case "logs": d = firstSeqDiff(a.logs, b.logs); break;
+      case "recording": d = firstRecordingDiff(a.recording, b.recording); break;
     }
     if (d !== undefined) out[kind] = d;
   }
