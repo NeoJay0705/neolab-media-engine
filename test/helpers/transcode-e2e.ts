@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { usingEngineBin } from "./engine-cmd.js";
 import { parseMoof } from "./moof.js";
 import { closers, type Env } from "./process.js";
 
@@ -10,7 +11,10 @@ import { closers, type Env } from "./process.js";
 export const LADDER_KEY = "KEY-ladder-V10";
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-export const HLS = { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 30 };
+/** External engine (ENGINE_BIN): no `extraWindowSegments`; `windowSec` = 3 x TD + 30 x TD with TD = 12 (default maxSegmentDurationSec; no user of HLS overrides it). */
+export const HLS = usingEngineBin()
+  ? { partTargetMs: 500, segmentTargetMs: 1000, windowSec: 3 * 12 + 30 * 12 }
+  : { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 30 };
 export const TRANSCODE = { encoder: "cpu", maxEncoders: 8, restartMaxDelayMs: 30000 };
 
 export const ent = (height: number, bitrate: number, maxFrameRate = 30): { height: number; bitrate: number; maxFrameRate: number } => ({ height, bitrate, maxFrameRate });

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, expect, it } from "vitest";
 import { chromium, type Browser } from "playwright-core";
 import { waitPlaylist } from "../helpers/e2e.js";
+import { usingEngineBin } from "../helpers/engine-cmd.js";
 import { STREAM_KEY } from "../helpers/harness.js";
 import { buildCompatPlan, replay } from "../helpers/ingest-compat.js";
 import { ffmpegFlv, readFlv } from "../helpers/media.js";
@@ -78,7 +79,11 @@ it("V6: the engine process accepts a digest-handshake, AMF3, aggregate publish w
     aggFromMs: 3000, aggToMs: 12000, aggBatchMs: 200, // aggregates across the wrap, the config re-send and the first jump
   });
 
-  const env = await setup(undefined, { hls: { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 40 } });
+  // External engine (ENGINE_BIN): no `extraWindowSegments`; `windowSec` = 3 x TD + 40 x TD with TD = 12 (default maxSegmentDurationSec).
+  const hls = usingEngineBin()
+    ? { partTargetMs: 500, segmentTargetMs: 1000, windowSec: 3 * 12 + 40 * 12 }
+    : { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 40 };
+  const env = await setup(undefined, { hls });
   const node = env.node;
   const sub = await Subscriber.open(node.control, { streamIds: ["stream-p2"] }, { token: METADATA_SECRET });
   await sub.waitFor(() => sub.snapshotEnded(), 5000, "snapshot_end");

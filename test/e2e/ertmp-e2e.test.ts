@@ -3,6 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { chromium, type Browser } from "playwright-core";
 import { startPlayerServer } from "../../examples/player/serve.mjs";
 import { ffprobe, waitPlaylist } from "../helpers/e2e.js";
+import { usingEngineBin } from "../helpers/engine-cmd.js";
 import { killChildren, STREAM_KEY } from "../helpers/harness.js";
 import { Subscriber } from "../helpers/metadata.js";
 import { cleanupProcesses, closers, METADATA_SECRET, setup, waitEvent, type Env } from "../helpers/process.js";
@@ -18,7 +19,10 @@ afterEach(async () => {
 });
 
 const SIZE = "640x360";
-const HLS = { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 10 };
+/** External engine (ENGINE_BIN): no `extraWindowSegments`; `windowSec` = 3 x TD + 10 x TD with TD = 12 (default maxSegmentDurationSec). */
+const HLS = usingEngineBin()
+  ? { partTargetMs: 500, segmentTargetMs: 1000, windowSec: 3 * 12 + 10 * 12 }
+  : { partTargetMs: 500, segmentTargetMs: 1000, extraWindowSegments: 10 };
 /** HEVC / AV1 need a compatibility rendition unit: the real transcoder (`encoder: cpu`) encodes the compat H.264 rendition next to the passthrough primary. */
 const TRANSCODE = { encoder: "cpu", maxEncoders: 4 };
 
